@@ -1,17 +1,22 @@
-"""密码管理器 电脑端 v2.2 (PyQt6)。
+"""密码管理器 电脑端 v2.8.4（PyQt5 / PyQt6 兼容；打包为纯 PyQt5 包）。
 
 模型（规范 §12）：**本地库(vid) 与 服务器账号(username+用户密码) 解耦**。
 
-首页三按钮：
-1. 打开已有本地库 → 选一个本地库 → 只输入『密码库密码』解锁（不涉账号）。
+首页三张卡片：
+1. 打开本地库 → 选一个本地库 → 只输入『密码库密码』解锁（不涉账号）。
 2. 新建本地库 → 只输入『密码库密码』两遍，建一个空库（不涉账号）。
-3. 登录服务器拉取 → 用户名+用户密码拉取云端库 → 再用『密码库密码』解密 → 落地为本地库。
+3. 从服务器拉取 → 用户名+用户密码拉取云端库 → 再用『密码库密码』解密 → 落地为本地库。
 
-主窗解锁后：任何服务器账号都能对『当前本地库』推送/拉取（同步时才用账号/用户密码）。
+主窗解锁后：任何服务器账号都能对『当前本地库』推送/拉取（同步时才用用户名/用户密码）。
 多个账号可共享/同步同一个库；库里只记 last_account 供预填，不强制绑定。
 
+界面：theme.py 提供配色令牌 / QSS / 字形图标（浅色、深色、跟随系统）；
+主窗口 = 头部工具条（库与同步状态、搜索、新增/同步/锁定/更多）+ 卡片式记录列表
+（RecordDelegate 自绘）+ 字段化详情面板（逐项复制、遮罩、打开网址）+ 状态栏。
+
 安全约束：密码库密码永不上传；主密钥仅驻内存；HTTPS + 证书 SHA-256 pinning；
-同步日志禁止记录任何明文密码/主密码/密文内容。
+同步日志禁止记录任何明文密码/主密码/密文内容；无键鼠操作自动锁定（clipsec.idle_ms）；
+复制出的密码不进 Win+V 剪贴板历史、不上云（clipsec.exclude_clipboard）。
 """
 from __future__ import annotations
 
@@ -24,6 +29,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
 
 # Qt 绑定兼容层：优先 PyQt6；导入失败（如本机缺 6.11 所需的新版运行库）自动回退
 # PyQt5（打包时 spec 排除 PyQt6 即为纯 PyQt5 包）。两者 API 差异只有一处：
@@ -39,32 +45,45 @@ if getattr(sys, "frozen", False):
 
 try:
     # 审计更正：QLockFile 在 Qt5/Qt6 均属 QtCore（此前误放 QtGui 分支）
-    from PyQt6.QtCore import QLockFile, Qt, QTimer
-    from PyQt6.QtGui import QAction, QGuiApplication
+    from PyQt6.QtCore import (QEvent, QLockFile, QRect, QSize, Qt, QTimer,
+                              pyqtSignal)
+    from PyQt6.QtGui import (QAction, QBrush, QColor, QFont, QGuiApplication, QKeySequence,
+                             QPainter, QPen)
     from PyQt6.QtWidgets import (
-        QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
-        QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
-        QListWidgetItem, QMainWindow, QMessageBox, QProgressDialog, QPushButton,
-        QStackedWidget, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
+        QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
+        QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+        QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressDialog,
+        QPushButton, QScrollArea, QShortcut, QSpinBox, QSplitter, QStackedWidget, QStyle,
+        QStyledItemDelegate, QTabWidget, QTextEdit, QToolButton, QVBoxLayout, QWidget,
     )
 except ImportError:
-    from PyQt5.QtCore import QLockFile, Qt, QTimer
-    from PyQt5.QtGui import QGuiApplication
+    from PyQt5.QtCore import (QEvent, QLockFile, QRect, QSize, Qt, QTimer,
+                              pyqtSignal)
+    from PyQt5.QtGui import (QBrush, QColor, QFont, QGuiApplication, QKeySequence, QPainter,
+                             QPen)
     from PyQt5.QtWidgets import (
-        QApplication, QAction, QCheckBox, QDialog, QDialogButtonBox, QFileDialog,
-        QFormLayout, QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
-        QListWidgetItem, QMainWindow, QMessageBox, QProgressDialog, QPushButton,
-        QStackedWidget, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
+        QAbstractItemView, QAction, QApplication, QCheckBox, QComboBox, QDialog,
+        QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog,
+        QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+        QProgressDialog, QPushButton, QScrollArea, QShortcut, QSpinBox, QSplitter,
+        QStackedWidget, QStyle, QStyledItemDelegate, QTabWidget, QTextEdit, QToolButton,
+        QVBoxLayout, QWidget,
     )
 
+import clipsec
 import crypto
 import keyring_store
 import storage
 import sync
+import theme
 import vault as vault_mod
 from crypto import UnlockError
 
 APP_TITLE = "密码管理器"
+# 详情页里密码 / API Key 的遮罩字符
+MASK = "\u2022" * 10
+# 列表项数据角色：0x0100 = Qt.UserRole = 记录 id；0x0101 = 整条记录（委托自绘用）。
+_REC_ROLE = 0x0101
 
 _USERNAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{1,18}[a-zA-Z0-9]$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -177,8 +196,8 @@ class PasswordGeneratorDialog(QDialog):
         lay.addLayout(row)
         self.out = QLineEdit(); self.out.setReadOnly(True)
         lay.addWidget(self.out)
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                              | QDialogButtonBox.StandardButton.Cancel)
+        bb = _cn_buttons(QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                              | QDialogButtonBox.StandardButton.Cancel))
         bb.accepted.connect(self._accept); bb.rejected.connect(self.reject)
         lay.addWidget(bb)
         self._gen()
@@ -248,9 +267,11 @@ class RecordDialog(QDialog):
 
         lay = QVBoxLayout(self)
         lay.addWidget(self.tabs)
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Save
-                              | QDialogButtonBox.StandardButton.Cancel)
-        bb.button(QDialogButtonBox.StandardButton.Save).setText("保存")
+        bb = _cn_buttons(QDialogButtonBox(QDialogButtonBox.StandardButton.Save
+                              | QDialogButtonBox.StandardButton.Cancel))
+        save_btn = bb.button(QDialogButtonBox.StandardButton.Save)
+        save_btn.setText("保存")
+        _set_prop(save_btn, "primary", True)      # 保存是这张表单的主操作
         bb.accepted.connect(self._save); bb.rejected.connect(self.reject)
         lay.addWidget(bb)
 
@@ -264,9 +285,14 @@ class RecordDialog(QDialog):
             title = self.a_title.text().strip()
             if not title:
                 QMessageBox.warning(self, "缺少标题", "标题为必填项。"); return
+            apikey = self.a_key.text()
+            if not apikey.strip():
+                # 与 CSV 导入的校验对齐（"apikey 行的 apikey 必填"）：一条没有 Key 的
+                # API Key 记录既不能复制也没有意义，只会在库里留下一个空壳
+                QMessageBox.warning(self, "缺少 API Key", "API Key 为必填项。"); return
             self.result_record = {
                 "type": "apikey", "title": title, "url": None, "username": None,
-                "password": None, "apikey": self.a_key.text(),
+                "password": None, "apikey": apikey,
                 "note": self.a_note.toPlainText(),
             }
         else:
@@ -285,47 +311,114 @@ class RecordDialog(QDialog):
 
 # ============ 首页 / 解锁 / 建档 ============
 
-class WelcomeDialog(QDialog):
-    """首页三按钮：打开已有本地库 / 新建本地库 / 登录服务器拉取。
+class ChoiceCard(QFrame):
+    """首页的一张可选卡片：图标 + 标题 + 说明，整张可点（鼠标左键 / 回车）。
 
-    无本地库时『打开』禁用。
+    置灰（enabled=False）时不响应输入，并由 QSS 的 [off="true"] 降低对比度。
     """
 
-    def __init__(self, has_local: bool, parent=None):
+    clicked = pyqtSignal()
+
+    def __init__(self, glyph: str, title: str, desc: str, *, primary: bool = False,
+                 enabled: bool = True, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("欢迎使用")
-        self.setMinimumSize(360, 300)
+        self._enabled = bool(enabled)
+        self.setProperty("choice", True)
+        if primary and enabled:
+            self.setProperty("primary", True)
+        if not enabled:
+            self.setProperty("off", True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor if enabled
+                       else Qt.CursorShape.ArrowCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus if enabled else Qt.FocusPolicy.NoFocus)
+        self.setMinimumHeight(76)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(18, 16, 18, 16); lay.setSpacing(16)
+        ic = QLabel(glyph if theme.has_icons() else "")
+        ic.setProperty("glyph", True); ic.setProperty("big", True); ic.setProperty("tone", "primary")
+        ic.setAlignment(Qt.AlignmentFlag.AlignCenter); ic.setFixedWidth(40)
+        col = QVBoxLayout(); col.setSpacing(4)
+        t = QLabel(title)
+        t.setStyleSheet("font-size: 11pt; font-weight: 600;")   # 只设字号字重，颜色仍由主题管
+        d = QLabel(desc); d.setProperty("hint", True); d.setWordWrap(True)
+        col.addWidget(t); col.addWidget(d)
+        lay.addWidget(ic); lay.addLayout(col, 1)
+
+    def mouseReleaseEvent(self, e):  # noqa: N802
+        # PyQt6 用 position()（QPointF），PyQt5 只有 pos()；打包版是 PyQt5，必须兼容
+        pt = e.position().toPoint() if hasattr(e, "position") else e.pos()
+        if (self._enabled and e.button() == Qt.MouseButton.LeftButton
+                and self.rect().contains(pt)):
+            self.clicked.emit()
+        else:
+            super().mouseReleaseEvent(e)
+
+    def keyPressEvent(self, e):  # noqa: N802
+        if self._enabled and e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self.clicked.emit()
+        else:
+            super().keyPressEvent(e)
+
+
+class WelcomeDialog(QDialog):
+    """首页：三张卡片——打开本地库 / 新建本地库 / 从服务器拉取。无本地库时『打开』置灰。"""
+
+    def __init__(self, has_local: bool, parent=None, cfg: dict | None = None):
+        super().__init__(parent)
+        self.cfg = cfg if cfg is not None else storage.load_config()
+        self.setWindowTitle(APP_TITLE)
+        self.setMinimumWidth(620)
         self.choice: str | None = None
         lay = QVBoxLayout(self)
-        tip = QLabel("请选择：" if has_local else "首次使用：")
-        tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lay.addWidget(tip)
-        lay.addStretch(1)
+        lay.setContentsMargins(28, 26, 28, 20); lay.setSpacing(12)
 
-        self.open_btn = QPushButton("打开已有本地库")
-        self.open_btn.setMinimumHeight(48)
-        self.open_btn.setEnabled(has_local)
-        self.open_btn.clicked.connect(lambda: self._pick("open"))
-        lay.addWidget(self.open_btn)
+        logo = QLabel(theme.ICON_LOCK if theme.has_icons() else "")
+        logo.setProperty("glyph", True); logo.setProperty("big", True); logo.setProperty("tone", "primary")
+        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title = QLabel(APP_TITLE); title.setProperty("herotitle", True)
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub = QLabel("密码只在本机加密保存；需要多设备使用时，再同步到自己的服务器。")
+        sub.setProperty("hint", True); sub.setWordWrap(True); sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(logo); lay.addWidget(title); lay.addWidget(sub); lay.addSpacing(10)
 
-        new_btn = QPushButton("新建本地库")
-        new_btn.setMinimumHeight(48)
-        new_btn.clicked.connect(lambda: self._pick("new"))
-        lay.addWidget(new_btn)
+        self.open_card = ChoiceCard(theme.ICON_VAULT, "打开本地库",
+                                    "解锁这台电脑上已有的密码库",
+                                    primary=has_local, enabled=has_local)
+        self.new_card = ChoiceCard(theme.ICON_ADD, "新建本地库",
+                                   "在本机创建一个空库，只需设置一个密码库密码",
+                                   primary=not has_local)     # 没有本地库时，"新建"才是主操作
+        self.login_card = ChoiceCard(theme.ICON_DOWNLOAD, "从服务器拉取",
+                                     "用用户名和用户密码登录，把云端密码库下载到本机")
+        for card, choice in ((self.open_card, "open"), (self.new_card, "new"),
+                             (self.login_card, "login")):
+            card.clicked.connect(lambda ch=choice: self._pick(ch))
+            lay.addWidget(card)
 
-        login_btn = QPushButton("登录服务器拉取")
-        login_btn.setMinimumHeight(48)
-        login_btn.clicked.connect(lambda: self._pick("login"))
-        lay.addWidget(login_btn)
-
-        lay.addStretch(1)
-        quit_btn = QPushButton("退出")
+        lay.addSpacing(8)
+        bottom = QHBoxLayout()
+        foot = QLabel("密码库密码永不上传，也无法找回，请务必牢记。")
+        foot.setProperty("hint", True); foot.setWordWrap(True)
+        settings_btn = theme.button("设置")
+        _set_prop(settings_btn, "link", True)
+        settings_btn.clicked.connect(self._open_settings)
+        quit_btn = theme.button("退出")
+        _set_prop(quit_btn, "link", True)
         quit_btn.clicked.connect(self.reject)
-        lay.addWidget(quit_btn)
+        bottom.addWidget(foot, 1); bottom.addWidget(settings_btn); bottom.addWidget(quit_btn)
+        lay.addLayout(bottom)
+        (self.open_card if has_local else self.new_card).setFocus()
 
     def _pick(self, c: str):
         self.choice = c
         self.accept()
+
+    def _open_settings(self):
+        """首页也能进设置：首次使用（还没有本地库）时可直接填服务器地址与指纹。"""
+        if SettingsDialog(self.cfg, self).exec():
+            storage.save_config(self.cfg)
+            app = QApplication.instance()
+            if app is not None:
+                theme.apply(app, self.cfg.get("ui_theme", "system"))
 
 
 class VaultPickerDialog(QDialog):
@@ -351,8 +444,8 @@ class VaultPickerDialog(QDialog):
         if vaults:
             self.list.setCurrentRow(row)
         lay.addWidget(self.list)
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                              | QDialogButtonBox.StandardButton.Cancel)
+        bb = _cn_buttons(QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                              | QDialogButtonBox.StandardButton.Cancel))
         bb.button(QDialogButtonBox.StandardButton.Ok).setText("下一步")
         bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
         lay.addWidget(bb)
@@ -395,8 +488,8 @@ class ServerVaultPickerDialog(QDialog):
         if vaults:
             self.list.setCurrentRow(0)  # 默认最新一份
         lay.addWidget(self.list)
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                              | QDialogButtonBox.StandardButton.Cancel)
+        bb = _cn_buttons(QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                              | QDialogButtonBox.StandardButton.Cancel))
         bb.button(QDialogButtonBox.StandardButton.Ok).setText("下载这一份")
         bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
         lay.addWidget(bb)
@@ -415,17 +508,32 @@ class UnlockDialog(QDialog):
     def __init__(self, vid: str, meta: dict, parent=None):
         super().__init__(parent)
         self.vid = vid
-        self.setWindowTitle(f"解锁 · {vault_display(vid, meta)}")
+        name = vault_display(vid, meta)
+        self.setWindowTitle(f"解锁 · {name}")
+        self.setMinimumWidth(400)
         self.password: str | None = None
-        f = QFormLayout(self)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18); lay.setSpacing(8)
+        g = QLabel(theme.ICON_LOCK if theme.has_icons() else "")
+        g.setProperty("glyph", True); g.setProperty("big", True); g.setProperty("tone", "primary")
+        g.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        t = QLabel(f"解锁 {name}"); t.setProperty("cardtitle", True)
+        t.setAlignment(Qt.AlignmentFlag.AlignCenter); t.setWordWrap(True)
+        h = QLabel("密码只在本机用于解密，不会上传。")
+        h.setProperty("hint", True); h.setAlignment(Qt.AlignmentFlag.AlignCenter); h.setWordWrap(True)
+        for w in (g, t, h):
+            lay.addWidget(w)
+        lay.addSpacing(6)
         self.pw = QLineEdit(); self.pw.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pw.setPlaceholderText("密码库密码")
         self.pw.returnPressed.connect(self._ok)
-        f.addRow("密码库密码", self.pw)
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                              | QDialogButtonBox.StandardButton.Cancel)
-        bb.button(QDialogButtonBox.StandardButton.Ok).setText("解锁")
+        lay.addWidget(self.pw)
+        bb = _cn_buttons(QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                          | QDialogButtonBox.StandardButton.Cancel))
+        ok = bb.button(QDialogButtonBox.StandardButton.Ok)
+        ok.setText("解锁"); _set_prop(ok, "primary", True)
         bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
-        f.addRow(bb)
+        lay.addWidget(bb)
         self.pw.setFocus()
 
     def _ok(self):
@@ -441,22 +549,32 @@ class NewVaultDialog(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("新建本地库")
-        self.setMinimumWidth(440)
+        self.setMinimumWidth(460)
         self.result: str | None = None
-        f = QFormLayout(self)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(22, 18, 22, 18); lay.setSpacing(10)
+        f = QFormLayout()
+        f.setHorizontalSpacing(18); f.setVerticalSpacing(10)
+        f.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.pw = QLineEdit(); self.pw.setEchoMode(QLineEdit.EchoMode.Password)
         self.pw2 = QLineEdit(); self.pw2.setEchoMode(QLineEdit.EchoMode.Password)
+        self.pw.setPlaceholderText("至少 8 位"); self.pw2.setPlaceholderText("再输入一次")
         f.addRow("密码库密码*", self.pw)
         f.addRow("确认密码库密码*", self.pw2)
+        lay.addLayout(f)
         hint = QLabel(
-            "· 密码库密码 = 本地加密主密码，**永不上传**、无法找回，请务必牢记。\n"
-            "· 用户名 / 用户密码 稍后点『同步』时再填即可（账号与本地库互不绑定）。")
-        hint.setWordWrap(True); f.addRow(hint)
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                              | QDialogButtonBox.StandardButton.Cancel)
-        bb.button(QDialogButtonBox.StandardButton.Ok).setText("创建")
+            "<ul style='margin-left:16px; -qt-list-indent:1;'>"
+            "<li>密码库密码 = 本地加密主密码，<b>永不上传</b>、无法找回，请务必牢记。</li>"
+            "<li>用户名 / 用户密码 稍后点『同步』时再填即可（账号与本地库互不绑定）。</li></ul>")
+        hint.setTextFormat(Qt.TextFormat.RichText)   # 明确富文本：此前 **…** 会原样显示星号
+        hint.setProperty("hint", True); hint.setWordWrap(True)
+        lay.addWidget(hint)
+        bb = _cn_buttons(QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                          | QDialogButtonBox.StandardButton.Cancel))
+        ok = bb.button(QDialogButtonBox.StandardButton.Ok)
+        ok.setText("创建"); _set_prop(ok, "primary", True)
         bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
-        f.addRow(bb)
+        lay.addWidget(bb)
         self.pw.setFocus()
 
     def _ok(self):
@@ -485,12 +603,14 @@ class LoginStep1Dialog(QDialog):
         fp_row = QHBoxLayout()
         self.forgot_btn = QPushButton("忘记密码？")
         self.forgot_btn.clicked.connect(self._forgot)
-        fp_row.addWidget(self.forgot_btn); fp_row.addStretch(1)
+        self.settings_btn = QPushButton("服务器设置…")
+        self.settings_btn.clicked.connect(self._open_settings)
+        fp_row.addWidget(self.forgot_btn); fp_row.addWidget(self.settings_btn); fp_row.addStretch(1)
         f.addRow(fp_row)
         hint = QLabel("第 1 步：用用户名 + 用户密码从服务器拉取云端密码库。")
         hint.setWordWrap(True); f.addRow(hint)
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                              | QDialogButtonBox.StandardButton.Cancel)
+        bb = _cn_buttons(QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                              | QDialogButtonBox.StandardButton.Cancel))
         bb.button(QDialogButtonBox.StandardButton.Ok).setText("下一步")
         bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
         f.addRow(bb)
@@ -498,6 +618,14 @@ class LoginStep1Dialog(QDialog):
 
     def _forgot(self):
         ForgotPwdDialog(self.cfg, self).exec()
+
+    def _open_settings(self):
+        """登录前也能配置服务器：首次从云端拉取的用户不必先建一个本地库。"""
+        if SettingsDialog(self.cfg, self).exec():
+            storage.save_config(self.cfg)
+            app = QApplication.instance()
+            if app is not None:
+                theme.apply(app, self.cfg.get("ui_theme", "system"))
 
     def _ok(self):
         u = self.username.text().strip()
@@ -531,8 +659,8 @@ class LoginStep2Dialog(QDialog):
         lay.addLayout(f)
         hint = QLabel("输入该密码库的密码库密码（本地解密用，不会上传）。")
         hint.setWordWrap(True); lay.addWidget(hint)
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                              | QDialogButtonBox.StandardButton.Cancel)
+        bb = _cn_buttons(QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                              | QDialogButtonBox.StandardButton.Cancel))
         bb.button(QDialogButtonBox.StandardButton.Ok).setText("登录")
         bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
         lay.addWidget(bb)
@@ -620,8 +748,9 @@ class SyncDialog(QDialog):
 
     - 账号（用户名+用户密码）只在此处出现，用于认证服务器；与本地库不绑定。
     - 登录：GET /vault 验证用户密码 → 展示「推送」「拉取」。
-    - 注册：展开 账号/密码/确认/手机/邮箱，提交=首次推送建档（服务器只存密文）。
-    这里的「账号密码」= 用户密码（服务密码），密码库密码不出现在本框内。
+    - 注册：展开 用户名/用户密码/确认/手机/邮箱，提交=首次推送建档（服务器只存密文）。
+    术语统一为"用户名 / 用户密码"（服务端、安卓端、文档均如此），不再混用"账号密码"；
+    密码库密码不出现在本框内。
     """
 
     def __init__(self, cfg: dict, prefill_account: str, parent=None):
@@ -647,8 +776,8 @@ class SyncDialog(QDialog):
         self.service_pwd = QLineEdit(); self.service_pwd.setEchoMode(QLineEdit.EchoMode.Password)
         self.remember = QCheckBox("记住用户密码到系统凭据库")
         self.remember.setChecked(bool(self.cfg.get("remember_service_pwd", True)))
-        f.addRow("账号", self.username)
-        f.addRow("账号密码", self.service_pwd)
+        f.addRow("用户名", self.username)
+        f.addRow("用户密码", self.service_pwd)
         f.addRow(self.remember)
         lay.addLayout(f)
 
@@ -671,9 +800,10 @@ class SyncDialog(QDialog):
         self.auth_status = QLabel("")
         self.auth_status.setWordWrap(True)
         lay.addWidget(self.auth_status)
+        lay.addStretch(1)       # 对话框高度取最高一页（注册页），余量留在这里而不是撑开各行
 
         row = QHBoxLayout()
-        self.test_btn = QPushButton("测试连接 / 健康检查")
+        self.test_btn = QPushButton("测试连接")
         self.test_btn.clicked.connect(self._test)
         cancel = QPushButton("取消")
         cancel.clicked.connect(self.reject)
@@ -690,24 +820,32 @@ class SyncDialog(QDialog):
         self.reg_pwd2 = QLineEdit(); self.reg_pwd2.setEchoMode(QLineEdit.EchoMode.Password)
         self.reg_phone = QLineEdit()
         self.reg_email = QLineEdit()
-        f.addRow("账号", self.reg_user)
-        f.addRow("账号密码", self.reg_pwd)
-        f.addRow("确认账号密码", self.reg_pwd2)
+        f.addRow("用户名", self.reg_user)
+        f.addRow("用户密码", self.reg_pwd)
+        f.addRow("确认用户密码", self.reg_pwd2)
         f.addRow("手机号", self.reg_phone)
         f.addRow("邮箱", self.reg_email)
         lay.addLayout(f)
-        tip = QLabel("· 账号密码 = 用户密码（服务密码），至少 8 位，仅存服务器端 Argon2 校验值。\n"
-                     "· 手机号与邮箱至少填写一项，用于将来找回密码，只存服务器端。\n"
-                     "· 注册 = 只在服务器建一个账号（云端此时零份库），**不会上传你当前的密码库**。\n"
-                     "· 注册后想上传本地库：回到本页点『登录』→ 选『推送』即可（每推送一次云端多一份历史）。\n"
-                     "· 账号与本地库不绑定：换一个账号『登录』即可拉取/推送到同一个本地库。")
-        tip.setWordWrap(True); lay.addWidget(tip)
+        # 富文本里换行符不起作用（五行会挤成一段），所以用 <ul>；下方留余量给页高
+        tip = QLabel(
+            "<ul style='margin-left:16px; -qt-list-indent:1;'>"
+            "<li>用户密码至少 8 位；服务器只保存它的 Argon2 校验值。</li>"
+            "<li>手机号与邮箱至少填写一项，用于将来找回密码，服务器只存哈希。</li>"
+            "<li>注册 = 只在服务器建一个账号（云端此时零份库），<b>不会上传你当前的密码库</b>。</li>"
+            "<li>注册后想上传本地库：回到本页点『登录』→ 选『推送』即可（每推送一次云端多一份历史）。</li>"
+            "<li>账号与本地库不绑定：换一个账号『登录』即可拉取/推送到同一个本地库。</li></ul>")
+        tip.setTextFormat(Qt.TextFormat.RichText)
+        tip.setProperty("hint", True); tip.setWordWrap(True)
+        lay.addWidget(tip)
+        lay.addStretch(1)
 
         btns = QHBoxLayout()
-        self.do_register_btn = QPushButton("注册账号")
+        self.do_register_btn = QPushButton("注册")
         back = QPushButton("返回")
         self.do_register_btn.clicked.connect(self._on_register)
         back.clicked.connect(lambda: self.stack.setCurrentIndex(0))
+        self.do_register_btn.setDefault(True)
+        _set_prop(self.do_register_btn, "primary", True)
         btns.addWidget(self.do_register_btn); btns.addWidget(back); btns.addStretch(1)
         lay.addLayout(btns)
         return page
@@ -745,14 +883,14 @@ class SyncDialog(QDialog):
         u = self.username.text().strip()
         p = self.service_pwd.text()
         if not u or not p:
-            self.auth_status.setText("请输入账号和账号密码。"); return
+            self.auth_status.setText("请输入用户名和用户密码。"); return
         self.auth_status.setText("登录中…")
         self.login_btn.setEnabled(False)
         self.register_btn.setEnabled(False)
         try:
             vaults = wait_for(self, self._client().list_vaults, "正在登录服务器…")
         except sync.AuthError:
-            self.auth_status.setText("账号或账号密码错误。"); return
+            self.auth_status.setText("用户名或用户密码错误。"); return
         except sync.PinError as e:
             self.auth_status.setText(f"证书指纹不匹配：{e}"); return
         except sync.SyncError as e:
@@ -777,7 +915,7 @@ class SyncDialog(QDialog):
         u = self.username.text().strip()
         if u and not valid_username(u):
             self.auth_status.setText(
-                "账号不合法：需 3-20 位字母数字 . _ -，首尾字母数字，不能全是数字，且不得含连续点号。")
+                "用户名不合规：需 3-20 位字母数字 . _ -，首尾字母数字，不能全是数字，且不得含连续点号。")
             return
         self.reg_user.setText(u)
         self.stack.setCurrentIndex(1)
@@ -789,12 +927,12 @@ class SyncDialog(QDialog):
         phone = self.reg_phone.text().strip()
         email = self.reg_email.text().strip()
         if not valid_username(u):
-            QMessageBox.warning(self, "账号不合法",
+            QMessageBox.warning(self, "用户名不合规",
                                 "需 3-20 位字母数字 . _ -，首尾字母数字，不能全是数字，且不得含连续点号。"); return
         if len(p) < 8:
-            QMessageBox.warning(self, "太弱", "账号密码至少 8 位。"); return
+            QMessageBox.warning(self, "太弱", "用户密码至少 8 位。"); return
         if p != p2:
-            QMessageBox.warning(self, "不一致", "两次输入的账号密码不一致。"); return
+            QMessageBox.warning(self, "不一致", "两次输入的用户密码不一致。"); return
         if not phone and not email:
             QMessageBox.warning(self, "缺少联系方式", "手机号与邮箱至少填写一项。"); return
         if email and not _EMAIL_RE.match(email):
@@ -824,7 +962,7 @@ class SyncDialog(QDialog):
                                      f"连接成功。服务器状态: {info.get('status', '?')}")
         except sync.PinError as e:
             QMessageBox.critical(self, "证书指纹不匹配",
-                                 f"{e}\n\n请在『服务器设置』中核对/重新获取指纹。")
+                                 f"{e}\n\n请在『更多 → 设置 → 服务器』中核对/重新获取指纹。")
         except sync.SyncError as e:
             QMessageBox.critical(self, "连接失败", str(e))
 
@@ -848,8 +986,8 @@ class ChangeVaultPwdDialog(QDialog):
                      "· 修改后本地立即重新加密、并标记『未同步』。\n"
                      "· 记得随后点同步推送，否则其它设备拉到的是旧库。")
         tip.setWordWrap(True); f.addRow(tip)
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                              | QDialogButtonBox.StandardButton.Cancel)
+        bb = _cn_buttons(QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                              | QDialogButtonBox.StandardButton.Cancel))
         bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
         f.addRow(bb)
 
@@ -880,8 +1018,8 @@ class ChangeServicePwdDialog(QDialog):
         f.addRow("确认新用户密码", self.new2)
         tip = QLabel("用户密码只在同步时用于 Basic 认证，不影响密码库文件本身。")
         tip.setWordWrap(True); f.addRow(tip)
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                              | QDialogButtonBox.StandardButton.Cancel)
+        bb = _cn_buttons(QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                              | QDialogButtonBox.StandardButton.Cancel))
         bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
         f.addRow(bb)
         remembered = keyring_store.load_service_pwd(username)
@@ -918,8 +1056,8 @@ class ConfirmAccountDialog(QDialog):
         tip = QLabel("注销会永久删除该云端账号及其云端密码库（本地库保留、可重新注册）。\n"
                      "请输入该账号当前的用户密码以确认。")
         tip.setWordWrap(True); f.addRow(tip)
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                              | QDialogButtonBox.StandardButton.Cancel)
+        bb = _cn_buttons(QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                              | QDialogButtonBox.StandardButton.Cancel))
         bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
         f.addRow(bb)
         remembered = keyring_store.load_service_pwd(username)
@@ -935,49 +1073,119 @@ class ConfirmAccountDialog(QDialog):
         self.accept()
 
 
-# ============ 服务器设置 ============
+# ============ 设置 ============
 
-class ServerSettingsDialog(QDialog):
+class SettingsDialog(QDialog):
+    """设置：外观（主题）/ 安全（自动锁定、剪贴板清空）/ 服务器（地址、证书指纹）。
+
+    主题切换即时预览，取消则恢复打开设置前的主题。服务器地址留空表示"只用本地、
+    不同步"——此前空地址也过不了校验，纯本地用户被迫填一个假地址才能保存设置。
+    """
+
+    _MODES = (("system", "跟随系统（Windows 深浅色）"), ("light", "浅色"), ("dark", "深色"))
+    _FP_RE = re.compile(r"^[0-9a-f]{64}$")
+
     def __init__(self, cfg: dict, parent=None):
         super().__init__(parent)
         self.cfg = cfg
-        self.setWindowTitle("服务器设置")
-        self.setMinimumWidth(540)
-        f = QFormLayout(self)
+        self._orig_theme = cfg.get("ui_theme", "system")
+        self.setWindowTitle("设置")
+        self.setMinimumWidth(600)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(20, 18, 20, 18); lay.setSpacing(12)
+
+        # 外观
+        self.theme_box = QComboBox()
+        for key, label in self._MODES:
+            self.theme_box.addItem(label, key)
+        cur = next((i for i, (k, _l) in enumerate(self._MODES) if k == self._orig_theme), 0)
+        self.theme_box.setCurrentIndex(cur)
+        self.theme_box.currentIndexChanged.connect(self._preview_theme)
+        lay.addWidget(self._card("外观", [("界面主题", self.theme_box)]))
+
+        # 安全
+        self.auto_lock = QSpinBox()
+        self.auto_lock.setRange(0, 240); self.auto_lock.setSingleStep(5)
+        self.auto_lock.setSpecialValueText("关闭"); self.auto_lock.setSuffix(" 分钟")
+        self.auto_lock.setValue(int(cfg.get("auto_lock_minutes", 10)))
+        self.clip_clear = QSpinBox()
+        self.clip_clear.setRange(0, 600); self.clip_clear.setSingleStep(5)
+        self.clip_clear.setSpecialValueText("不清空"); self.clip_clear.setSuffix(" 秒")
+        self.clip_clear.setValue(int(cfg.get("clipboard_clear_seconds", 30)))
+        lay.addWidget(self._card("安全", [
+            ("无键鼠操作自动锁定", self.auto_lock),
+            ("复制后清空剪贴板", self.clip_clear),
+        ], hints=[
+            "锁定后需重新输入密码库密码；复制到剪贴板的密码不会进入 Win+V 剪贴板历史，也不会同步到云端。",
+        ]))
+
+        # 服务器
         self.url = QLineEdit(cfg.get("server_url", ""))
         self.fp = QLineEdit(cfg.get("cert_fingerprint", ""))
-        self.clip_clear = QLineEdit(str(cfg.get("clipboard_clear_seconds", 30)))
-        f.addRow("服务器地址 (https://host:port)", self.url)
-        f.addRow("证书 SHA-256 指纹", self.fp)
-        f.addRow("剪贴板清空 (秒, 0=禁用)", self.clip_clear)
-        row = QHBoxLayout()
         fetch = QPushButton("从服务器获取指纹")
         fetch.clicked.connect(self._fetch_fp)
-        row.addWidget(fetch); row.addStretch(1)
-        f.addRow(row)
-        tip = QLabel("· 自签证书：必须先取指纹、再 pinning，防止中间人。\n"
-                     "· 获取过程临时用 insecure TLS，仅读取证书、不发送任何用户数据。")
-        tip.setWordWrap(True); f.addRow(tip)
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                              | QDialogButtonBox.StandardButton.Cancel)
+        fp_row = QHBoxLayout(); fp_row.setSpacing(8)
+        fp_row.addWidget(self.fp, 1); fp_row.addWidget(fetch)
+        lay.addWidget(self._card("服务器（仅同步时使用）", [
+            ("服务器地址 (https://host:port)", self.url),
+            ("证书 SHA-256 指纹", fp_row),
+        ], hints=[
+            "自签证书：必须先获取指纹再同步，防止中间人。获取过程临时用不校验的 TLS，"
+            "仅读取证书本身，不发送任何账号数据。",
+        ]))
+        lay.addStretch(1)
+        bb = _cn_buttons(QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                              | QDialogButtonBox.StandardButton.Cancel))
         bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
-        f.addRow(bb)
+        lay.addWidget(bb)
+
+    def _card(self, title: str, rows: list, hints: list = ()) -> QWidget:
+        card = QFrame(); card.setProperty("card", True)
+        v = QVBoxLayout(card)
+        v.setContentsMargins(16, 14, 16, 14); v.setSpacing(8)
+        t = QLabel(title)
+        t.setStyleSheet("font-size: 11pt; font-weight: 600;")
+        v.addWidget(t)
+        form = QFormLayout()
+        form.setHorizontalSpacing(18); form.setVerticalSpacing(8)
+        form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        for label, field in rows:
+            form.addRow(label, field)
+        v.addLayout(form)
+        for h in hints:
+            lab = QLabel(h); lab.setProperty("hint", True); lab.setWordWrap(True)
+            v.addWidget(lab)
+        return card
+
+    def _preview_theme(self, index: int):
+        # 只预览、先不改 cfg：取消/关闭窗口（X / Esc）都必须回到打开前的主题，
+        # 且不能让内存里的 cfg 带着未保存的预览值（否则主窗口与 config.json 不一致）
+        mode = self.theme_box.itemData(index) or "system"
+        app = QApplication.instance()
+        if app is not None:
+            theme.apply(app, mode)
+
+    def reject(self):
+        self.cfg["ui_theme"] = self._orig_theme
+        app = QApplication.instance()
+        if app is not None:
+            theme.apply(app, self._orig_theme)
+        super().reject()
 
     def _fetch_fp(self):
         import hashlib
         import http.client
         import ssl
-        from urllib.parse import urlsplit
         u = self.url.text().strip()
         parts = urlsplit(u)
         if parts.scheme != "https" or not parts.hostname:
-            QMessageBox.warning(self, "非 HTTPS", "仅支持 https://。"); return
+            QMessageBox.warning(self, "非 HTTPS", "仅支持 https:// 开头的地址。"); return
 
         def fetch() -> str:
             ctx = ssl.create_default_context()
             ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
             conn = http.client.HTTPSConnection(parts.hostname, parts.port or 443,
-                                                timeout=15, context=ctx)
+                                               timeout=15, context=ctx)
             try:
                 conn.connect()
                 der = conn.sock.getpeercert(binary_form=True)
@@ -999,29 +1207,177 @@ class ServerSettingsDialog(QDialog):
             self.fp.setText(fp)
 
     def _ok(self):
-        from urllib.parse import urlsplit
         u = self.url.text().strip()
-        parts = urlsplit(u)
-        if parts.scheme != "https" or not parts.hostname:
-            QMessageBox.warning(self, "地址无效",
-                                "出于安全考虑只允许 https://host:port 形式的服务器地址。")
+        if u:
+            parts = urlsplit(u)
+            if parts.scheme != "https" or not parts.hostname:
+                QMessageBox.warning(self, "地址无效",
+                                    "出于安全考虑只允许 https://host:port 形式的服务器地址"
+                                    "（不需要同步可留空）。")
+                return
+        # 指纹：允许带冒号粘贴（openssl 的常见输出），统一去冒号、小写后保存——
+        # 否则一个多余的冒号就会让 pinning 永远"不匹配"，且用户看不出原因
+        fp = self.fp.text().strip().lower().replace(":", "")
+        if fp and not self._FP_RE.match(fp):
+            QMessageBox.warning(self, "指纹无效",
+                                "证书 SHA-256 指纹应为 64 位十六进制字符"
+                                "（可带冒号分隔），或留空表示不校验指纹。")
             return
-        self.cfg["server_url"] = u
-        self.cfg["cert_fingerprint"] = self.fp.text().strip().lower()
-        try:
-            self.cfg["clipboard_clear_seconds"] = max(0, int(self.clip_clear.text()))
-        except ValueError:
-            QMessageBox.warning(self, "数字无效", "秒数需为整数。"); return
+        self.cfg.update({
+            "server_url": u,
+            "cert_fingerprint": fp,
+            "clipboard_clear_seconds": int(self.clip_clear.value()),
+            "auto_lock_minutes": int(self.auto_lock.value()),
+            "ui_theme": self.theme_box.currentData() or "system",
+        })
         self.accept()
 
 
 # ============ 主窗口 ============
 
+def _host_of(url: str | None) -> str:
+    """记录网址的展示用短主机名（列表副标题用）；解析不了就原样截断。"""
+    if not url:
+        return ""
+    try:
+        netloc = urlsplit(url).netloc
+    except ValueError:
+        netloc = ""
+    if netloc:
+        return netloc.split("@")[-1].split(":")[0]
+    return url[:40]
+
+
+def _is_http_url(url: str | None) -> bool:
+    try:
+        parts = urlsplit((url or "").strip())
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and bool(parts.hostname)
+
+
+def _record_subtitle(rec: dict) -> str:
+    if rec.get("type") == "apikey":
+        return "API Key"
+    parts = [p for p in (rec.get("username"), _host_of(rec.get("url"))) if p]
+    return " · ".join(parts) or "网站登录"
+
+
+def _set_prop(widget, name: str, value) -> None:
+    """改动态属性后必须 unpolish/polish，QSS 的 [prop="x"] 选择器才会重新命中。"""
+    widget.setProperty(name, value)
+    st = widget.style()
+    if st is not None:
+        st.unpolish(widget)
+        st.polish(widget)
+    widget.update()
+
+
+_CN_BUTTONS = {
+    QDialogButtonBox.StandardButton.Ok: "确定", QDialogButtonBox.StandardButton.Cancel: "取消",
+    QDialogButtonBox.StandardButton.Save: "保存", QDialogButtonBox.StandardButton.Close: "关闭",
+    QDialogButtonBox.StandardButton.Yes: "是", QDialogButtonBox.StandardButton.No: "否",
+    QDialogButtonBox.StandardButton.Apply: "应用",
+}
+
+
+def _cn_buttons(bb: QDialogButtonBox) -> QDialogButtonBox:
+    """QDialogButtonBox 的标准按钮默认显示英文 OK/Cancel（包里没带 Qt 翻译），统一成中文。
+    调用方之后仍可按需改单个按钮文字（如"解锁""创建"）。"""
+    for std, text in _CN_BUTTONS.items():
+        b = bb.button(std)
+        if b is not None:
+            b.setText(text)
+    return bb
+
+
+class RecordDelegate(QStyledItemDelegate):
+    """列表行 = 一张圆角卡片：类型徽标（字形）、标题、副标题（用户名 · 主机名），KEY 类右上角带标签。
+
+    颜色全部取自 theme.tokens()：切换浅/深色主题无需重建列表，下一次重绘即生效。
+    """
+
+    ROW_H = 60
+
+    def sizeHint(self, option, index):  # noqa: N802 (Qt 命名)
+        w = 240
+        vw = self.parent()
+        if vw is not None and hasattr(vw, "viewport"):
+            w = max(160, vw.viewport().width())
+        return QSize(w, self.ROW_H)
+
+    def paint(self, painter, option, index):  # noqa: N802
+        rec = index.data(_REC_ROLE) or {}
+        t = theme.tokens()
+        is_key = rec.get("type") == "apikey"
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        r = option.rect.adjusted(6, 3, -6, 3)
+        align_center = Qt.AlignmentFlag.AlignCenter
+        align_left_v = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        elide = Qt.TextElideMode.ElideRight
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        bg = t["primary_soft"] if selected else (t["surface2"] if hovered else t["surface"])
+        painter.setBrush(QColor(bg))
+        painter.setPen(QPen(QColor(t["primary"] if selected else t["border"]), 1))
+        painter.drawRoundedRect(r, 8, 8)
+
+        # 徽标：选中时卡片底色已经是 primary_soft，徽标改用 surface 才不"隐身"
+        badge = QRect(r.left() + 10, r.center().y() - 17, 34, 34)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(t["surface"] if selected
+                               else t["key_soft" if is_key else "primary_soft"]))
+        painter.drawRoundedRect(badge, 8, 8)
+        painter.setPen(QColor(t["key"] if is_key else t["primary"]))
+        f = QFont(theme.MDL2 if theme.has_icons() else theme.UI_FONT)
+        f.setPixelSize(15 if theme.has_icons() else 13)
+        if not theme.has_icons():
+            f.setBold(True)
+        painter.setFont(f)
+        painter.drawText(badge, align_center,
+                         (theme.ICON_KEY if is_key else theme.ICON_SITE)
+                         if theme.has_icons() else ("K" if is_key else "W"))
+
+        x = badge.right() + 12
+        right = r.right() - (50 if is_key else 10)
+        f = QFont(theme.UI_FONT)
+        f.setPixelSize(14)
+        f.setBold(True)
+        painter.setFont(f)
+        fm = painter.fontMetrics()
+        painter.setPen(QColor(t["text"]))
+        title_rect = QRect(x, r.top() + 9, right - x, 20)
+        painter.drawText(title_rect, align_left_v,
+                         fm.elidedText(rec.get("title") or "", elide, title_rect.width()))
+        f.setPixelSize(12)
+        f.setBold(False)
+        painter.setFont(f)
+        fm = painter.fontMetrics()
+        painter.setPen(QColor(t["muted"]))
+        sub_rect = QRect(x, r.top() + 31, right - x, 18)
+        painter.drawText(sub_rect, align_left_v,
+                         fm.elidedText(_record_subtitle(rec), elide, sub_rect.width()))
+        if is_key:
+            tag = QRect(r.right() - 46, r.top() + 12, 36, 16)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(t["surface"] if selected else t["key_soft"]))
+            painter.drawRoundedRect(tag, 4, 4)
+            f.setPixelSize(10)
+            f.setBold(True)
+            painter.setFont(f)
+            painter.setPen(QColor(t["key"]))
+            painter.drawText(tag, align_center, "KEY")
+        painter.restore()
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(APP_TITLE)
-        self.resize(820, 540)
+        self.resize(1000, 640)
+        self.setMinimumSize(820, 520)
         self.vault: vault_mod.Vault = vault_mod.Vault()
         self.vid: str = ""
         self.vault_pwd: str | None = None
@@ -1030,87 +1386,237 @@ class MainWindow(QMainWindow):
         self.account: str = ""
         self.cfg = storage.load_config()
         self.current_id: str | None = None
+        self._last_selected: str | None = None   # 锁定前选中的记录，解锁后还原
+        self._secrets: list = []                  # 详情页里"正在明文显示"的 (标签, 值, 按钮)
+        self._iconified: list = []                # (控件, 字形, 颜色键)，换主题时重画
+        self._detail_icons: list = []            # 详情页里的图标按钮，随详情清空一起丢弃
 
         self._build_ui()
-        self._build_menu()
+        self._apply_theme()
 
         self.clip_timer = QTimer(self); self.clip_timer.setSingleShot(True)
         self.clip_timer.timeout.connect(self._clear_clipboard)
         self._clip_value: str = ""
+        # 自动锁定：每 15 秒看一眼全系统空闲时长
+        self.idle_timer = QTimer(self); self.idle_timer.setInterval(15000)
+        self.idle_timer.timeout.connect(self._check_idle)
+        self.idle_timer.start()
 
     # ---- UI ----
     def _build_ui(self):
         central = QWidget(); self.setCentralWidget(central)
         lay = QVBoxLayout(central)
+        lay.setContentsMargins(14, 12, 14, 8); lay.setSpacing(10)
+        lay.addWidget(self._build_header())
 
-        top = QHBoxLayout()
-        self.who = QLabel("未解锁"); self.who.setStyleSheet("font-weight:bold;")
-        top.addWidget(self.who); top.addSpacing(20)
-        self.search = QLineEdit(); self.search.setPlaceholderText("搜索标题/网址/用户名/备注…")
-        self.search.textChanged.connect(self._refresh_list)
-        top.addWidget(self.search, 1)
-        for text, slot in (("新增", self._add), ("同步", self._sync),
-                           ("导入CSV", self._import_csv), ("导出CSV", self._export_csv)):
-            b = QPushButton(text); b.clicked.connect(slot); top.addWidget(b)
-        lay.addLayout(top)
+        # 主体三页：0 = 列表 + 详情；1 = 空态（无记录 / 搜索无结果，通栏）；2 = 已锁定（通栏）
+        self._body = QStackedWidget()
+        split = QSplitter(Qt.Orientation.Horizontal)
+        split.setChildrenCollapsible(False)
+        split.addWidget(self._build_list_pane())
+        split.addWidget(self._build_detail_pane())
+        split.setStretchFactor(0, 2); split.setStretchFactor(1, 3)
+        split.setSizes([400, 580])
+        self.splitter = split
+        self._body.addWidget(split)
+        self._body.addWidget(self._build_empty_page())
+        self._body.addWidget(self._build_locked_page())
+        lay.addWidget(self._body, 1)
 
-        body = QHBoxLayout()
-        self.list = QListWidget(); self.list.setMinimumWidth(240)
+        sb = self.statusBar(); sb.setSizeGripEnabled(True)
+        self.count_lbl = QLabel("")
+        sb.addPermanentWidget(self.count_lbl)
+        self._set_status("就绪")
+
+    def _build_header(self) -> QWidget:
+        header = QFrame(); header.setObjectName("header")
+        hl = QHBoxLayout(header)
+        hl.setContentsMargins(12, 10, 12, 10); hl.setSpacing(10)
+        self.vault_chip = QLabel(); self.vault_chip.setProperty("chip", True)
+        self.sync_chip = QLabel(); self.sync_chip.setProperty("chip", True)
+        hl.addWidget(self.vault_chip); hl.addWidget(self.sync_chip)
+
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("搜索标题 / 网址 / 用户名")
+        self.search.setToolTip("搜索范围：标题、网址、用户名、备注（不搜密码和 API Key）")
+        self.search.setClearButtonEnabled(True)
+        self.search.setMinimumWidth(240)
+        self.search.textChanged.connect(lambda _t: self._refresh_list())
+        hl.addWidget(self.search, 1)           # 吃掉芯片与按钮之间的全部余量
+
+        self.add_btn = theme.button("新增", theme.ICON_ADD, tooltip="新增记录 (Ctrl+N)")
+        _set_prop(self.add_btn, "primary", True)
+        self.add_btn.clicked.connect(self._add)
+        self.sync_btn = theme.button("同步", theme.ICON_SYNC, tooltip="推送到服务器 / 从服务器拉取")
+        self.sync_btn.clicked.connect(self._sync)
+        self.lock_btn = theme.button("锁定", theme.ICON_LOCK, icononly=True,
+                                     tooltip="锁定密码库 (Ctrl+L)")
+        self.lock_btn.clicked.connect(self._toggle_lock)
+        more = theme.button("更多", theme.ICON_MORE, tooltip="更多操作")
+        more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.more_menu = QMenu(self)
+        self._menu_glyphs: list = []
+        for entry in (
+                ("导入 CSV…", self._import_csv, theme.ICON_DOWNLOAD),
+                ("导出 CSV…", self._export_csv, theme.ICON_UPLOAD),
+                None,
+                ("修改密码库密码…", self._change_vault_pwd, theme.ICON_LOCK),
+                ("修改用户密码…", self._change_service_pwd, theme.ICON_USER),
+                ("注销云端账户…", self._delete_account, theme.ICON_DELETE),
+                None,
+                ("打开其他本地库…", self._switch_vault, theme.ICON_VAULT),
+                ("新建本地库…", self._new_vault_menu, theme.ICON_ADD),
+                ("删除本地库…", self._delete_vault_menu, theme.ICON_DELETE),
+                None,
+                ("设置…", self._settings, theme.ICON_SETTINGS)):
+            if entry is None:
+                self.more_menu.addSeparator(); self._menu_glyphs.append(None)
+                continue
+            text, slot, glyph = entry
+            act = QAction(text, self)
+            act.triggered.connect(slot)
+            self.more_menu.addAction(act)
+            self._menu_glyphs.append((act, glyph))
+        more.setMenu(self.more_menu)
+        self._iconified += [(self.add_btn, theme.ICON_ADD, "on_primary"),
+                            (self.sync_btn, theme.ICON_SYNC, "text"),
+                            (self.lock_btn, theme.ICON_LOCK, "text"),
+                            (more, theme.ICON_MORE, "text")]
+        for b in (self.add_btn, self.sync_btn, self.lock_btn, more):
+            hl.addWidget(b)
+        return header
+
+    def _build_list_pane(self) -> QWidget:
+        self.list = QListWidget(); self.list.setObjectName("recordList")
+        self.list.setItemDelegate(RecordDelegate(self.list))
+        self.list.setUniformItemSizes(True)
+        self.list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.list.setMouseTracking(True)      # 卡片悬停态
         self.list.currentItemChanged.connect(self._on_select)
-        body.addWidget(self.list, 1)
-        self.detail = QTextEdit(); self.detail.setReadOnly(True)
-        self.detail.setMinimumWidth(320)
-        body.addWidget(self.detail, 2)
-        lay.addLayout(body, 1)
+        self.list.itemDoubleClicked.connect(lambda _item: self._edit())
 
-        bottom = QHBoxLayout()
-        self.edit_btn = QPushButton("编辑"); self.edit_btn.clicked.connect(self._edit)
-        self.del_btn = QPushButton("删除"); self.del_btn.clicked.connect(self._delete)
-        self.copy_user = QPushButton("复制用户名")
-        self.copy_user.clicked.connect(lambda: self._copy_field("username"))
-        self.copy_pass = QPushButton("复制密码")
-        self.copy_pass.clicked.connect(lambda: self._copy_field("password"))
-        self.copy_key = QPushButton("复制API Key")
-        self.copy_key.clicked.connect(lambda: self._copy_field("apikey"))
-        for b in (self.edit_btn, self.del_btn, self.copy_user, self.copy_pass, self.copy_key):
-            bottom.addWidget(b)
-        bottom.addStretch(1)
-        self.status = QLabel("就绪")
-        bottom.addWidget(self.status)
-        lay.addLayout(bottom)
-        self._set_buttons_enabled(False)
+        # 列表内的按键：Enter 编辑、Delete 删除（只在列表有焦点时生效，WidgetShortcut）
+        for key, slot in (("Return", self._edit), ("Delete", self._delete)):
+            sc = QShortcut(QKeySequence(key), self.list)
+            sc.setContext(Qt.ShortcutContext.WidgetShortcut)
+            sc.activated.connect(slot)
+        # 窗口级快捷键
+        for key, slot in (("Ctrl+F", self._focus_search), ("Ctrl+N", self._add),
+                          ("Ctrl+L", self._toggle_lock)):
+            sc = QShortcut(QKeySequence(key), self)
+            sc.activated.connect(slot)
+        return self.list
 
-    def _build_menu(self):
-        m_lib = self.menuBar().addMenu("本地库")
-        for text, slot in (
-                ("打开其他本地库…", self._switch_vault),
-                ("新建本地库…", self._new_vault_menu),
-                ("删除本地库…", self._delete_vault_menu),
-        ):
-            act = QAction(text, self); act.triggered.connect(slot); m_lib.addAction(act)
-        m_acc = self.menuBar().addMenu("账户/同步")
-        for text, slot in (
-                ("修改密码库密码…", self._change_vault_pwd),
-                ("修改用户密码…", self._change_service_pwd),
-                ("注销云端账户…", self._delete_account),
-        ):
-            act = QAction(text, self); act.triggered.connect(slot); m_acc.addAction(act)
-        m_set = self.menuBar().addMenu("设置")
-        act = QAction("服务器设置…", self); act.triggered.connect(self._settings)
-        m_set.addAction(act)
+    @staticmethod
+    def _hero_page(glyph: str, tone: str) -> tuple[QWidget, QVBoxLayout, QLabel, QLabel]:
+        """通栏提示页骨架：大字形 + 标题 + 说明，垂直居中。返回 (页面, 布局, 标题, 说明)。"""
+        page = QWidget()
+        vl = QVBoxLayout(page); vl.setContentsMargins(24, 24, 24, 24); vl.setSpacing(6)
+        vl.addStretch(1)
+        g = QLabel(glyph if theme.has_icons() else "")
+        g.setProperty("glyph", True); g.setProperty("big", True); g.setProperty("tone", tone)
+        g.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        t = QLabel(""); t.setProperty("cardtitle", True); t.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        h = QLabel(""); h.setProperty("hint", True)
+        h.setAlignment(Qt.AlignmentFlag.AlignCenter); h.setWordWrap(True)
+        for w in (g, t, h):
+            vl.addWidget(w)
+        vl.addStretch(1)
+        return page, vl, t, h
 
-    def _set_status(self, t: str): self.status.setText(t)
+    def _build_empty_page(self) -> QWidget:
+        page, _vl, t, h = self._hero_page(theme.ICON_VAULT, "muted")
+        self.empty_title, self.empty_hint = t, h
+        return page
 
-    def _set_buttons_enabled(self, on: bool):
-        for b in (self.edit_btn, self.del_btn, self.copy_user, self.copy_pass, self.copy_key):
-            b.setEnabled(on)
+    def _build_detail_pane(self) -> QWidget:
+        self.right = QStackedWidget()
+        self.detail_scroll = QScrollArea()
+        self.detail_scroll.setWidgetResizable(True)
+        self.detail_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.detail_card = QWidget(); self.detail_card.setObjectName("detailCard")
+        self.detail_lay = QVBoxLayout(self.detail_card)
+        self.detail_lay.setContentsMargins(20, 18, 20, 18); self.detail_lay.setSpacing(2)
+        self.detail_lay.addStretch(1)
+        self.detail_scroll.setWidget(self.detail_card)
+        self.right.addWidget(self.detail_scroll)          # 0：记录详情
+
+        page, _vl, t, h = self._hero_page(theme.ICON_INFO, "muted")   # 1：未选中（刷新过程中的过渡态）
+        t.setText("选择一条记录")
+        h.setText("双击或按 Enter 编辑；每一项右侧的按钮可复制、打开网址。")
+        self.right.addWidget(page)
+        self.right.setCurrentIndex(1)
+        return self.right
+
+    def _build_locked_page(self) -> QWidget:
+        page, vl, t, self.lock_reason = self._hero_page(theme.ICON_LOCK, "primary")
+        t.setText("密码库已锁定")
+        btn_row = QHBoxLayout(); btn_row.addStretch(1)
+        unlock_btn = theme.button("解锁", theme.ICON_UNLOCK, tooltip="重新解锁 (Ctrl+L)")
+        _set_prop(unlock_btn, "primary", True)
+        unlock_btn.clicked.connect(self._toggle_lock)
+        self._iconified.append((unlock_btn, theme.ICON_UNLOCK, "on_primary"))
+        btn_row.addWidget(unlock_btn); btn_row.addStretch(1)
+        hint = QLabel("解锁后回到锁定前的位置。"); hint.setProperty("hint", True)
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        vl.addSpacing(10); vl.addLayout(btn_row); vl.addSpacing(6); vl.addWidget(hint)
+        return page
+
+    def _set_status(self, t: str):
+        self.statusBar().showMessage(t)
+
+    def _focus_search(self):
+        self.search.setFocus()
+        self.search.selectAll()
+
+    def _update_chips(self):
+        """头部两个状态芯片 + 右下角条数：随解锁/同步/锁定状态刷新。"""
+        self.search.setEnabled(self._key is not None)    # 锁定后没有可搜索的明文
+        if not self.vid:
+            self._set_chip(self.vault_chip, "未打开密码库", "muted")
+            self.sync_chip.hide(); self.count_lbl.setText("")
+            return
+        meta = storage.load_meta(self.vid)
+        self._set_chip(self.vault_chip, vault_display(self.vid, meta), "primary")
+        self.sync_chip.show()
+        if self._key is None:
+            self._set_chip(self.sync_chip, "已锁定", "muted")
+        elif meta.get("never_uploaded", True):
+            self._set_chip(self.sync_chip, "未同步", "warn")
+        else:
+            self._set_chip(self.sync_chip, "已同步", "muted")
+        n = len(self.vault.active_records()) if self._key is not None else None
+        self.count_lbl.setText(f"{n} 条记录" if n is not None else "")
+
+    def _set_chip(self, chip: QLabel, text: str, tone: str):
+        chip.setText(text)
+        _set_prop(chip, "tone", tone)
+
+    def _apply_theme(self):
+        """套用主题并重画所有"渲染时固化颜色"的图标（字形图标是像素图，不会自动换色）。"""
+        app = QApplication.instance()
+        if app is not None:
+            theme.apply(app, self.cfg.get("ui_theme", "system"))
+        if not theme.has_icons():
+            return
+        t = theme.tokens()
+        for widget, glyph, color_key in self._iconified + self._detail_icons:
+            widget.setIcon(theme.icon(glyph, t[color_key]))
+        for entry in self._menu_glyphs:
+            if entry is not None:
+                act, glyph = entry
+                act.setIcon(theme.icon(glyph, t["text"]))
+        if self.list is not None:
+            self.list.viewport().update()
 
     # ---- 启动流程 ----
     def bootstrap(self) -> bool:
         storage.migrate_legacy_users()
         vaults = storage.list_vaults()
         has_local = len(vaults) > 0
-        w = WelcomeDialog(has_local, self)
+        w = WelcomeDialog(has_local, self, cfg=self.cfg)
         if not w.exec() or not w.choice:
             return False
         if w.choice == "login":
@@ -1206,7 +1712,8 @@ class MainWindow(QMainWindow):
             storage.log_sync(vid, f"登录拉取 ok @{u} 云端#{pick.selected_vid}")
             return self._unlock(vid, storage.load_meta(vid), preset_pwd=vp)
 
-    def _unlock(self, vid: str, meta: dict, preset_pwd: str | None = None) -> bool:
+    def _unlock(self, vid: str, meta: dict, preset_pwd: str | None = None,
+                *, select_id: str | None = None) -> bool:
         if preset_pwd is None:
             d = UnlockDialog(vid, meta, self)
             if not d.exec() or d.password is None:
@@ -1216,8 +1723,10 @@ class MainWindow(QMainWindow):
             pwd = preset_pwd
         try:
             v, key, salt = storage.load_vault_ex(vid, pwd)
-        except UnlockError:
-            QMessageBox.critical(self, "解锁失败", "密码库密码错误或数据损坏。")
+        except UnlockError as e:
+            # 密码错误时 crypto 不给原因（防信息泄露）；库文件缺失时 storage 给出明确说明
+            QMessageBox.critical(self, "解锁失败",
+                                 str(e).strip() or "密码库密码错误或数据已损坏。")
             return False
         # 换库/重新解锁前清掉上一次复制的内容（只清我们自己写入的）
         self.clip_timer.stop()
@@ -1230,22 +1739,23 @@ class MainWindow(QMainWindow):
         self.account = meta.get("last_account") or ""
         self.cfg["last_vid"] = vid
         storage.save_config(self.cfg)
-        self._refresh_list()
+        self._refresh_list(select_id=select_id or self._last_selected)
         self._refresh_header(meta)
-        pending = " · 未同步" if meta.get("never_uploaded", True) else ""
+        pending = "" if not meta.get("never_uploaded", True) else " · 有未同步的修改"
         self._set_status(
             f"已解锁 · {len(v.active_records())} 条 · label={v.label or '—'}{pending}")
         return True
 
     def _refresh_header(self, meta: dict | None = None):
-        """标题栏 / 「当前」标签统一刷新（拉取、改密后也要更新）。"""
+        """标题栏 / 头部芯片统一刷新（拉取、改密、同步后也要更新）。"""
         if not self.vid:
+            self.setWindowTitle(APP_TITLE)
+            self._update_chips()
             return
         if meta is None:
             meta = storage.load_meta(self.vid)
-        disp = vault_display(self.vid, meta)
-        self.setWindowTitle(f"{APP_TITLE} · {disp}")
-        self.who.setText(f"当前：{disp}")
+        self.setWindowTitle(f"{APP_TITLE} · {vault_display(self.vid, meta)}")
+        self._update_chips()
 
     def _switch_vault(self):
         """切换到另一个本地库（需重新解锁目标库）。取消/失败时保持当前库不动。"""
@@ -1287,6 +1797,7 @@ class MainWindow(QMainWindow):
                 f"含 {meta.get('record_count', 0)} 条记录。\n"
                 f"此操作只删本机文件，不影响云端账号/云端库。{warn}\n\n确定删除？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
         storage.delete_vault(vid)
@@ -1309,98 +1820,295 @@ class MainWindow(QMainWindow):
         self.vault = vault_mod.Vault()
         self.account = ""
         self.current_id = None
+        self._last_selected = None
         self.clip_timer.stop()
         self._clear_clipboard()
         self.search.clear()
-        self.list.clear(); self.detail.clear()
-        self._set_buttons_enabled(False)
-        self.who.setText("未解锁")
-        self.setWindowTitle(APP_TITLE)
+        self.list.clear()
+        self._clear_detail()
+        self.right.setCurrentIndex(1)
+        self.empty_title.setText("还没有打开密码库")
+        self.empty_hint.setText("从首页打开或新建一个本地库；多设备使用可从服务器拉取。")
+        self._body.setCurrentIndex(1)
+        self._refresh_header()
+
+    # ---- 锁定 ----
+    def _toggle_lock(self):
+        """锁定按钮 / Ctrl+L：未锁则锁，已锁则弹解锁。"""
+        if self._key is not None:
+            self._lock()
+        elif self.vid:
+            self._unlock(self.vid, storage.load_meta(self.vid))
+
+    def _lock(self, reason: str = "") -> None:
+        """锁定 = 把会话里的明文全部清掉：主密钥、密码库密码、内存中的记录、详情页。
+
+        解锁后回到原位置（_last_selected）；磁盘上什么都不动。
+        """
+        if not self.vid or self._key is None:
+            return
+        self._last_selected = self.current_id
+        self.clip_timer.stop()
+        self._clear_clipboard()
+        self._key = None
+        self._salt = None
+        self.vault_pwd = None
+        self.vault = vault_mod.Vault()          # 内存里的明文记录整体丢弃
+        self.current_id = None
+        self.list.clear()
+        self._clear_detail()
+        self.lock_reason.setText(reason)
+        self._body.setCurrentIndex(2)
+        self._refresh_header()
+        self._set_status("已锁定")
+
+    def _check_idle(self):
+        minutes = int(self.cfg.get("auto_lock_minutes", 10) or 0)
+        if minutes <= 0 or self._key is None:
+            return
+        # 有模态/弹出窗口时不锁：编辑对话框正开着时把底下的库锁掉，用户点"保存"
+        # 会写进一个已被替换的空库对象。等窗口关掉后的下一次 tick 再锁。
+        if QApplication.activeModalWidget() is not None:
+            return
+        if QApplication.activePopupWidget() is not None:
+            return
+        if clipsec.idle_ms() >= minutes * 60 * 1000:
+            self._lock(f"连续 {minutes} 分钟没有键盘鼠标操作，已自动锁定。")
+
+    def _require_unlock(self) -> bool:
+        """所有会动到库的操作的入口守卫：未解锁则先引导解锁。"""
+        if self.vid and self._key is not None:
+            return True
+        if self.vid:
+            self._toggle_lock()
+        else:
+            QMessageBox.information(self, "未打开密码库", "请先打开一个本地库。")
+        return bool(self.vid) and self._key is not None
+
+    def changeEvent(self, event):  # noqa: N802
+        # 窗口一失焦就把明文重新遮住：切走窗口去别处粘贴时，详情页不该一直亮着密码
+        if event.type() == QEvent.Type.WindowDeactivate:
+            self._mask_all()
+        super().changeEvent(event)
 
     # ---- 列表 ----
-    def _refresh_list(self):
+    def _refresh_list(self, select_id: str | None = None):
+        keep = select_id or self.current_id   # 必须在 clear() 之前取（clear 会触发选中置空）
         self.list.clear()
-        kw = self.search.text()
+        kw = self.search.text().strip()
         recs = self.vault.search(kw) if kw else self.vault.active_records()
         for r in recs:
-            icon = "🔑" if r["type"] == "apikey" else "🌐"
-            item = QListWidgetItem(f"{icon} {r['title']}")
+            item = QListWidgetItem()
             item.setData(Qt.ItemDataRole.UserRole, r["id"])
+            item.setData(_REC_ROLE, r)
             self.list.addItem(item)
-        if self.list.count():
-            self.list.setCurrentRow(0)
+        row = next((i for i, r in enumerate(recs) if r["id"] == keep), -1)
+        if row < 0 and recs:
+            row = 0
+        if recs:
+            self._body.setCurrentIndex(0)
+            self.list.setCurrentRow(row)
         else:
-            self.current_id = None; self.detail.clear(); self._set_buttons_enabled(False)
+            self.current_id = None
+            self._clear_detail()
+            self.right.setCurrentIndex(1)
+            # 空态通栏显示：空库与"搜索无结果"是两件事，文案必须分开
+            if kw:
+                self.empty_title.setText(f"没有找到匹配「{kw}」的记录")
+                self.empty_hint.setText("换个关键词试试。搜索范围：标题 / 网址 / 用户名 / 备注。")
+            else:
+                self.empty_title.setText("还没有记录")
+                self.empty_hint.setText("点击右上角「新增」或按 Ctrl+N 添加第一条。")
+            self._body.setCurrentIndex(1)
+        self._update_chips()
 
     def _on_select(self, cur, _prev):
         if cur is None:
-            self.current_id = None; self.detail.clear(); self._set_buttons_enabled(False)
+            self.current_id = None
+            self._clear_detail()
+            self.right.setCurrentIndex(1)
             return
         rid = cur.data(Qt.ItemDataRole.UserRole)
         self.current_id = rid
         rec = self.vault.get(rid)
-        if not rec: return
-        self._set_buttons_enabled(True)
-        is_key = rec["type"] == "apikey"
-        self.copy_user.setVisible(not is_key)
-        self.copy_pass.setVisible(not is_key)
-        self.copy_key.setVisible(is_key)
-        lines = [f"类型：{'API Key' if is_key else '网站登录'}",
-                 f"标题：{rec['title']}"]
-        if not is_key:
-            lines += [f"网址：{rec.get('url') or '—'}",
-                      f"用户名：{rec.get('username') or '—'}",
-                      "密码：••••••（点击下方复制）"]
+        if not rec:
+            return
+        self._render_detail(rec)
+
+    def _clear_detail(self):
+        """清空详情页。旧控件先 hide() 再 deleteLater()：deleteLater 要等控制权回到事件循环
+        才真正销毁，期间它仍是可见子控件，会和新字段叠在一起（快速切换记录时出现重影）。"""
+        self._mask_all()
+        self._detail_icons.clear()
+        while self.detail_lay.count():
+            it = self.detail_lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    def _mask_all(self):
+        for _lbl, _val, btn in self._secrets:
+            btn.setChecked(False)
+        self._secrets.clear()
+
+    def _render_detail(self, rec: dict):
+        self._clear_detail()
+
+        is_key = rec.get("type") == "apikey"
+        head = QHBoxLayout(); head.setSpacing(12)
+        glyph = QLabel(theme.ICON_KEY if is_key else theme.ICON_SITE)
+        glyph.setProperty("glyph", True)
+        _set_prop(glyph, "tone", "key" if is_key else "primary")
+        glyph.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        glyph.setFixedWidth(32)
+        title = QLabel(rec.get("title") or "")
+        title.setProperty("cardtitle", True); title.setWordWrap(True)
+        title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        head.addWidget(glyph); head.addWidget(title, 1)
+        edit_btn = theme.button("编辑", theme.ICON_EDIT, tooltip="编辑这条记录 (Enter)")
+        edit_btn.clicked.connect(self._edit)
+        del_btn = theme.button("删除", theme.ICON_DELETE, tooltip="删除这条记录 (Delete)")
+        _set_prop(del_btn, "danger", True)
+        del_btn.clicked.connect(self._delete)
+        self._detail_icons += [(edit_btn, theme.ICON_EDIT, "text"),
+                               (del_btn, theme.ICON_DELETE, "danger")]
+        head.addWidget(edit_btn); head.addWidget(del_btn)
+
+        w = QWidget(); w.setLayout(head)
+        self.detail_lay.addWidget(w)
+        line = QFrame(); line.setFrameShape(QFrame.Shape.HLine); line.setFrameShadow(QFrame.Shadow.Plain)
+        line.setStyleSheet(f"color: {theme.tokens()['border']};")   # 分隔线颜色随主题（QSS 未覆盖 QFrame 线色）
+        self.detail_lay.addWidget(line)
+
+        if is_key:
+            self.detail_lay.addWidget(self._field_row("API Key", rec.get("apikey"), secret=True))
         else:
-            lines += ["API Key：••••••（点击下方复制）"]
-        if rec.get("note"):
-            lines += ["", f"备注：{rec['note']}"]
-        self.detail.setPlainText("\n".join(lines))
+            self.detail_lay.addWidget(self._field_row("网址", rec.get("url"), openable=True))
+            self.detail_lay.addWidget(self._field_row("用户名", rec.get("username")))
+            self.detail_lay.addWidget(self._field_row("密码", rec.get("password"), secret=True))
+        self.detail_lay.addWidget(self._field_row("备注", rec.get("note")))
+        self.detail_lay.addSpacing(6)
+        self.detail_lay.addStretch(1)          # 内容顶对齐，余量留给底部
+        self.right.setCurrentIndex(0)
+
+    def _field_row(self, label: str, value: str | None, *, secret: bool = False,
+                   openable: bool = False) -> QWidget:
+        w = QWidget()
+        h = QHBoxLayout(w); h.setContentsMargins(0, 3, 0, 3); h.setSpacing(8)
+        lab = QLabel(label); lab.setProperty("fieldlabel", True); lab.setFixedWidth(64)
+        lab.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        lab.setContentsMargins(0, 8, 0, 0)
+        val = QLabel(); val.setProperty("value", True); val.setWordWrap(True)
+        val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse
+                                    | Qt.TextInteractionFlag.TextSelectableByKeyboard)
+        h.addWidget(lab); h.addWidget(val, 1)
+        value = value or ""
+        if secret:
+            val.setText(MASK)
+            eye = theme.button("显示"); _set_prop(eye, "link", True)
+            eye.setCheckable(True)
+
+            def _toggle(on: bool, v=val, s=value, b=eye):
+                v.setText(s if on else MASK)
+                b.setText("隐藏" if on else "显示")
+            eye.toggled.connect(_toggle)
+            h.addWidget(eye)
+            self._secrets.append((val, value, eye))
+        else:
+            val.setText(value if value else "—")
+        if value:
+            cp = theme.button("复制", theme.ICON_COPY, tooltip=f"复制{label}")
+            cp.clicked.connect(lambda _checked=False, s=value, what=label: self._copy_value(s, what))
+            self._detail_icons.append((cp, theme.ICON_COPY, "text"))
+            h.addWidget(cp)
+        if openable and _is_http_url(value):
+            op = theme.button("打开", theme.ICON_OPEN, tooltip="用默认浏览器打开")
+            op.clicked.connect(lambda _checked=False, s=value: self._open_url(s))
+            self._detail_icons.append((op, theme.ICON_OPEN, "text"))
+            h.addWidget(op)
+        return w
 
     # ---- CRUD ----
     def _add(self):
+        if not self._require_unlock():
+            return
         d = RecordDialog(self)
         if d.exec() and d.result_record:
             r = d.result_record
-            self.vault.add(type=r["type"], title=r["title"], url=r["url"],
-                           username=r["username"], password=r["password"],
-                           apikey=r["apikey"], note=r["note"])
-            self._save_local(); self._refresh_list()
+            rid = self.vault.add(type=r["type"], title=r["title"], url=r["url"],
+                                 username=r["username"], password=r["password"],
+                                 apikey=r["apikey"], note=r["note"])
+            if self._save_local():
+                self._refresh_list(select_id=rid)   # 新增后选中新记录，而不是永远跳回第一条
 
     def _edit(self):
-        if not self.current_id: return
+        if not self._require_unlock():
+            return
+        if not self.current_id:
+            return
         rec = self.vault.get(self.current_id)
+        if not rec:
+            return
         d = RecordDialog(self, dict(rec))
         if d.exec() and d.result_record:
             self.vault.update(self.current_id, **d.result_record)
-            self._save_local(); self._refresh_list()
+            if self._save_local():
+                self._refresh_list(select_id=self.current_id)
 
     def _delete(self):
-        if not self.current_id: return
+        if not self._require_unlock():
+            return
+        if not self.current_id:
+            return
         rec = self.vault.get(self.current_id)
-        if QMessageBox.question(self, "删除", f"确定删除「{rec['title']}」？") \
-                != QMessageBox.StandardButton.Yes: return
+        if not rec:
+            return
+        row = self.list.currentRow()
+        if QMessageBox.question(
+                self, "删除记录", f"确定删除「{rec['title']}」？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+        ) != QMessageBox.StandardButton.Yes:
+            return
         self.vault.delete(self.current_id)
-        self._save_local(); self._refresh_list()
+        if self._save_local():
+            self._refresh_list()
+            # 选中落到原位置的那条（原来就是最后一条则落到新的最后一条）
+            if self.list.count():
+                self.list.setCurrentRow(min(row, self.list.count() - 1))
 
-    def _save_local(self):
-        storage.save_vault(self.vid, self.vault, never_uploaded=True,
-                           key=self._key, salt=self._salt)
+    def _save_local(self) -> bool:
+        if self._key is None or self._salt is None:
+            QMessageBox.warning(self, "会话已锁定", "请先解锁密码库再保存。")
+            return False
+        try:
+            storage.save_vault(self.vid, self.vault, never_uploaded=True,
+                               key=self._key, salt=self._salt)
+        except OSError as e:
+            QMessageBox.critical(self, "保存失败",
+                                 f"写入本地库失败，本次修改尚未落盘：\n{e}")
+            self._set_status("保存失败")
+            return False
+        self._update_chips()
         self._set_status(f"已保存 · {len(self.vault.active_records())} 条 · 未同步")
+        return True
 
     # ---- 复制 ----
-    def _copy_field(self, field: str):
-        if not self.current_id: return
-        rec = self.vault.get(self.current_id)
-        val = (rec or {}).get(field) or ""
+    def _copy_value(self, val: str, what: str = ""):
         if not val:
-            self._set_status("无可复制内容"); return
+            self._set_status("没有可复制的内容"); return
         QGuiApplication.clipboard().setText(val)
+        # 打上"不进 Win+V 历史 / 不上云"标记（失败静默：复制本身已经成功）
+        clipsec.exclude_clipboard()
         self._clip_value = val
         secs = int(self.cfg.get("clipboard_clear_seconds", 30))
         if secs > 0:
             self.clip_timer.start(secs * 1000)
-        self._set_status(f"已复制，{secs} 秒后自动清空剪贴板")
+            self._set_status(f"已复制{(' ' + what) if what else ''}，{secs} 秒后自动清空剪贴板")
+        else:
+            self._set_status(f"已复制{(' ' + what) if what else ''}")
 
     def _clear_clipboard(self):
         """只清本应用刚写入的内容；用户后来复制的东西不动。"""
@@ -1411,7 +2119,11 @@ class MainWindow(QMainWindow):
             cb.clear()
         self._clip_value = ""
 
-    def closeEvent(self, event):
+    def _open_url(self, url: str):
+        if not theme.open_external(url):
+            self._set_status("只允许打开 http / https 网址")
+
+    def closeEvent(self, event):  # noqa: N802
         self.clip_timer.stop()
         self._clear_clipboard()
         # 审计报告 C3：退出时取消排队任务、不等待在途网络调用（daemon 线程随后终止）
@@ -1420,8 +2132,8 @@ class MainWindow(QMainWindow):
 
     # ---- 同步 ----
     def _sync(self):
-        if not self.vid:
-            QMessageBox.information(self, "未解锁", "请先解锁一个本地库。"); return
+        if not self._require_unlock():
+            return
         meta = storage.load_meta(self.vid)
         prefill = meta.get("last_account") or ""
         d = SyncDialog(self.cfg, prefill, self)
@@ -1442,7 +2154,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "证书指纹不匹配", str(e))
         except sync.AuthError as e:
             self._set_status("认证失败")
-            QMessageBox.critical(self, "账号或账号密码错误", str(e))
+            QMessageBox.critical(self, "用户名或用户密码错误", str(e))
         except sync.UsernameTakenError as e:
             self._set_status("注册失败")
             QMessageBox.critical(self, "用户名已被占用", str(e))
@@ -1478,7 +2190,7 @@ class MainWindow(QMainWindow):
         """仅创建服务器账号（云端零份库），不上传本地密码库。"""
         wait_for(self, lambda: client.register(
             service_pwd=r["service_pwd"], email=r["email"], phone=r["phone"]),
-            "正在注册账号…")
+            "正在注册…")
         storage.log_sync(self.vid, f"注册账号 ok @{r['username']}（云端零份库，待推送）")
         self._remember_service_pwd(r)
         meta = storage.load_meta(self.vid)
@@ -1486,7 +2198,7 @@ class MainWindow(QMainWindow):
         storage.save_meta(self.vid, meta)
         self.account = r["username"]
         self._refresh_header(meta)
-        self._set_status(f"注册成功 · 请登录并『推送』本地库")
+        self._set_status("注册成功 · 请登录并『推送』本地库")
         QMessageBox.information(
             self, "注册成功",
             "账号已在服务器创建（云端目前零份库，未上传你的密码库）。\n\n"
@@ -1543,8 +2255,9 @@ class MainWindow(QMainWindow):
         if meta.get("never_uploaded"):
             if QMessageBox.question(
                     self, "本地有未推送修改",
-                    "本地尚未推送到服务器的修改会被**覆盖丢失**。确定拉取？",
+                    "本地尚未推送到服务器的修改会被<b>覆盖丢失</b>。确定拉取？",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
             ) != QMessageBox.StandardButton.Yes:
                 self._set_status("已取消"); return
         try:
@@ -1584,14 +2297,17 @@ class MainWindow(QMainWindow):
 
     # ---- 改密 ----
     def _change_vault_pwd(self):
-        if not self.vid: return
+        if not self._require_unlock():
+            return
         d = ChangeVaultPwdDialog(self)
-        if not d.exec() or not d.result: return
+        if not d.exec() or not d.result:
+            return
         old, new = d.result
         try:
             storage.load_vault(self.vid, old)
-        except UnlockError:
-            QMessageBox.critical(self, "失败", "旧密码库密码错误。"); return
+        except UnlockError as e:
+            QMessageBox.critical(self, "失败", str(e).strip() or "旧密码库密码错误。")
+            return
         if not self._export_before_pwd_change():
             return
         now = sync.now_ms()
@@ -1649,10 +2365,12 @@ class MainWindow(QMainWindow):
         return True
 
     def _change_service_pwd(self):
-        if not self.vid: return
+        if not self._require_unlock():
+            return
         meta = storage.load_meta(self.vid)
         d = ChangeServicePwdDialog(self.cfg, meta.get("last_account") or "", self)
-        if not d.exec() or not d.result: return
+        if not d.exec() or not d.result:
+            return
         r = d.result
         client = make_client(self.cfg, r["username"], r["old"])
         try:
@@ -1670,7 +2388,8 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "完成", "用户密码已修改。")
 
     def _delete_account(self):
-        if not self.vid: return
+        if not self._require_unlock():
+            return
         meta = storage.load_meta(self.vid)
         if not meta.get("last_account"):
             QMessageBox.information(self, "无账号",
@@ -1680,11 +2399,13 @@ class MainWindow(QMainWindow):
                 self, "危险：注销云端账户",
                 f"云端账户 {meta['last_account']} + 其云端密码库将被永久删除，本地库保留。\n\n"
                 "确定继续？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
         d = ConfirmAccountDialog(self.cfg, meta["last_account"], self)
-        if not d.exec() or not d.result: return
+        if not d.exec() or not d.result:
+            return
         r = d.result
         client = make_client(self.cfg, r["username"], r["old"])
         try:
@@ -1696,29 +2417,33 @@ class MainWindow(QMainWindow):
         meta = storage.load_meta(self.vid)
         meta["never_uploaded"] = True
         storage.save_meta(self.vid, meta)
+        self._refresh_header(meta)
         QMessageBox.information(self, "完成",
                                 "云端账户已注销。本地库保留，可重新注册。")
 
     # ---- 设置 ----
     def _settings(self):
-        d = ServerSettingsDialog(self.cfg, self)
+        d = SettingsDialog(self.cfg, self)
         if d.exec():
             storage.save_config(self.cfg)
+            self._apply_theme()
+            self._refresh_header()
             self._set_status("设置已保存")
 
     # ---- CSV ----
     def _import_csv(self):
-        if not self.vid:
-            QMessageBox.information(self, "未解锁", "请先解锁一个本地库。"); return
+        if not self._require_unlock():
+            return
         cols = ",".join(storage.CSV_COLUMNS)
         if QMessageBox.warning(
                 self, "导入 CSV",
                 "从 CSV 文件导入记录到当前本地库。\n\n"
-                f"⚠ 严格格式校验，**不符合格式的导入会整批失败**（一条都不会写入）：\n"
+                f"⚠ 严格格式校验，<b>不符合格式的导入会整批失败</b>（一条都不会写入）：\n"
                 f"· 第一行必须是列名，至少包含 type、title；标准表头：\n  {cols}\n"
                 "· type 只能是 login 或 apikey；title 必填；apikey 行的 apikey 必填。\n\n"
                 "确定选择文件？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.Yes,
         ) != QMessageBox.StandardButton.Yes:
             return
         path, _ = QFileDialog.getOpenFileName(self, "导入 CSV", "", "CSV 文件 (*.csv)")
@@ -1738,8 +2463,8 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(
                 self, "确认导入",
                 f"校验通过：{len(records)} 行符合格式。\n"
-                "将以**新增**方式导入当前本地库（不会覆盖已有记录）。\n"
-                "导入后会自动合并**完全相同**的重复条目——包括 CSV 内部的重复，"
+                "将以<b>新增</b>方式导入当前本地库（不会覆盖已有记录）。\n"
+                "导入后会自动合并<b>完全相同</b>的重复条目——包括 CSV 内部的重复，"
                 "以及与库内既有记录完全相同的行。继续？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
@@ -1752,7 +2477,9 @@ class MainWindow(QMainWindow):
         # 导入完成后自动去重：业务字段完全相同的记录只留一条（含 CSV 内部重复
         # 与 CSV 与库内已有记录撞车两种情况），避免一次导入翻倍出重复项
         removed = self.vault.dedupe()
-        self._save_local(); self._refresh_list()
+        if not self._save_local():
+            return
+        self._refresh_list()
         status = f"已导入 {len(records)} 条"
         msg = f"已导入 {len(records)} 条记录"
         if removed:
@@ -1760,26 +2487,30 @@ class MainWindow(QMainWindow):
             msg += f"，自动去重 {removed} 条完全重复项"
         self._set_status(status + " · 未同步")
         QMessageBox.information(self, "导入成功",
-                                 f"{msg}。请记得点『同步』推送。")
+                                f"{msg}。请记得点『同步』推送。")
 
     def _export_csv(self):
+        if not self._require_unlock():
+            return
         n = len(self.vault.active_records())
         if n == 0:
             QMessageBox.information(self, "无数据", "当前没有可导出的记录。"); return
         if QMessageBox.warning(
                 self, "导出明文警告",
-                f"将导出 {n} 条记录为 CSV，其中包含**明文密码/API Key**。\n"
+                f"将导出 {n} 条记录为 CSV，其中包含<b>明文密码/API Key</b>。\n"
                 "导出文件不受加密保护，请用后及时安全删除。\n\n确定继续？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
         ) != QMessageBox.StandardButton.Yes:
             return
         default = f"pwdmgr_export_{time.strftime('%Y%m%d_%H%M%S')}.csv"
         path, _ = QFileDialog.getSaveFileName(self, "导出 CSV", default, "CSV 文件 (*.csv)")
-        if not path: return
+        if not path:
+            return
         try:
             real = storage.export_csv(self.vault, path)
             QMessageBox.information(self, "已导出",
-                                     f"已导出到：\n{real}\n\n请妥善保管并及时删除该明文文件。")
+                                    f"已导出到：\n{real}\n\n请妥善保管并及时删除该明文文件。")
         except OSError as e:
             QMessageBox.critical(self, "导出失败", str(e))
 
@@ -1797,8 +2528,14 @@ def main():
         missing.append("keyring")
     # 打包版首次运行：把旧 %APPDATA%\PwdMgr 数据迁到 exe 同目录（便携模式）
     storage.migrate_appdata_to_portable()
+    # 高 DPI 必须在 QApplication 构造前开启（Qt5 默认不缩放，150%/200% 下界面极小）
+    theme.prepare_high_dpi()
     app = QApplication(sys.argv)
     app.setApplicationName(APP_TITLE)
+    theme.apply(app, storage.load_config().get("ui_theme", "system"))
+    app_icon = theme.icon(theme.ICON_LOCK, theme.tokens()["primary"])
+    if app_icon is not None:
+        app.setWindowIcon(app_icon)
     # 审计报告 C1：单实例锁——两个进程写同一个 vault.enc 会互相覆盖/损坏
     import tempfile as _tf
     _single = QLockFile(os.path.join(_tf.gettempdir(), "PwdMgr.single.lock"))

@@ -97,12 +97,17 @@ def config_path() -> str:
 # ---- 全局配置 ----
 
 DEFAULT_CONFIG = {
-    # 公开仓库不内置服务器地址/指纹；首次使用在「设置 → 服务器设置」里填写
+    # 公开仓库不内置服务器地址/指纹；首次使用在「设置 → 服务器」里填写
     "server_url": "",
     "cert_fingerprint": "",
     "clipboard_clear_seconds": 30,
     "last_vid": "",
     "remember_service_pwd": True,
+    # 界面主题：system（跟随 Windows 深浅色）/ light / dark
+    "ui_theme": "system",
+    # 无键鼠操作多少分钟后自动锁定（0 = 关闭）。密码管理器开着走开是常态，
+    # 默认 10 分钟；与历史遗留的 auto_lock_seconds（已移除的旧锁定概念）不是一回事
+    "auto_lock_minutes": 10,
 }
 
 
@@ -254,18 +259,23 @@ def create_vault(password: str, *, last_account: str = "") -> tuple[str, vault_m
 
 
 def load_vault(vid: str, password: str) -> vault_mod.Vault:
-    """从磁盘解密加载指定库；文件不存在返回空库。主密码错误抛 crypto.UnlockError。"""
+    """从磁盘解密加载指定库。主密码错误 / 库文件缺失抛 crypto.UnlockError。"""
     return load_vault_ex(vid, password)[0]
 
 
 def load_vault_ex(vid: str, password: str) -> tuple[vault_mod.Vault, bytes, bytes]:
-    """同 load_vault，并返回会话可复用的 (key, salt)，保存时免重跑 Argon2。"""
-    p = vault_path(vid)
+    """同 load_vault，并返回会话可复用的 (key, salt)，保存时免重跑 Argon2。
+
+    库文件不存在时抛 UnlockError 而不是返回"空库 + 新密钥"：此前的兜底行为会让
+    一个被误删/移走的 vault.enc 在解锁后表现为"密码全没了"的空库，用户接着点
+    保存，一个带新密钥的空库就覆盖写回——等于亲手把数据清空。正确做法是报错并
+    保留现场（目录、meta.json、.bak 都不动）。
+    """
+    p = vault_path(vid, create=False)   # 只读路径：不为一次加载顺手建出空目录
     if not os.path.exists(p):
-        salt = crypto.new_salt()
-        key = crypto.derive_key(password, salt, crypto.ARGON_M, crypto.ARGON_T,
-                                crypto.ARGON_P)
-        return vault_mod.Vault(), key, salt
+        raise crypto.UnlockError(
+            f"本地库 #{vid} 的加密文件不存在（可能已被移动或删除）：\n{p}\n\n"
+            "为避免覆盖，未做任何修改。")
     with open(p, "rb") as f:
         blob = f.read()
     plain, key, salt = crypto.open_vault(blob, password)

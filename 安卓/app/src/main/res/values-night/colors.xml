@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 深色配色（桌面端 DARK 令牌同源） -->
+<resources>
+    <color name="window">#15181C</color>
+    <color name="surface">#1E2329</color>
+    <color name="surface2">#28303A</color>
+    <color name="border">#343D48</color>
+    <color name="text">#E4E9EE</color>
+    <color name="muted">#98A3AF</color>
+    <color name="primary">#2DD4BF</color>
+    <color name="on_primary">#06302C</color>
+    <color name="on_primary_disabled">#3F6B67</color>
+    <color name="primary_pressed">#22B8A6</color>
+    <color name="primary_soft">#133B38</color>
+    <color name="key">#A78BFA</color>
+    <color name="key_soft">#2C2350</color>
+    <color name="danger">#F0716A</color>
+    <color name="danger_soft">#3A1F1E</color>
+    <color name="warn">#E3A33A</color>
+    <color name="warn_soft">#3A2C12</color>
+    <color name="disabled">#6B7683</color>
+    <color name="hero_end">#15181C</color>
+    <!-- 深色主题状态栏图标用浅色 -->
+    <bool name="light_status_bar">false</bool>
+</resources>

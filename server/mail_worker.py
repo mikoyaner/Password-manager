@@ -102,6 +102,22 @@ def _save_state(seen: dict, retries: dict) -> None:
     })
 
 
+def _save_state_safe(seen: dict, retries: dict) -> None:
+    """_save_state 的"不崩"包装（审计 S8）。
+
+    main() 里三处存盘都没有 try：磁盘满/目录不可写时 write_json_atomic 抛
+    OSError，异常穿过 try/finally（只负责 logout）直接让进程以非零码退出——
+    本轮已经处理完的邮件（已标 Seen）的去重记录和重试计数全部丢失，下一轮
+    从旧状态重来。存盘失败本身无法补救，但必须（1）记清楚日志（2）让本轮继续
+    跑完、正常退出，systemd 不会陷入崩溃重启循环。
+    """
+    try:
+        _save_state(seen, retries)
+    except OSError:
+        log.exception("scan state 保存失败：本轮 seen/retries 变更未持久化"
+                      "（磁盘满或目录不可写？）")
+
+
 def _mail_id(msg, raw: bytes) -> str:
     mid = str(msg.get("Message-ID", "")).strip()
     if mid:
@@ -401,18 +417,32 @@ def main() -> int:
                     # 进入去重状态停止重试，管理员修复后让用户重发申请即可。
                     seen[mid] = time.time()
                     retries.pop(mid, None)
-                    try:
-                        _smtp_send(os.environ["PWMGR_ADMIN_EMAIL"],
-                                   "找回邮件无法投递（需人工处理）",
-                                   f"一封找回请求邮件连续 {n} 轮投递失败，已放弃自动处理"
-                                   "（邮件保持未读）。请检查 mail.env 的 SMTP 配置或网络，"
-                                   "修复后让用户重发申请。")
-                    except Exception:
-                        log.warning("管理员告警发送失败（忽略）")
+                    # 审计 S2（本轮）：告警收件人此前写死 os.environ["PWMGR_ADMIN_EMAIL"]，
+                    # 而 server_setup.sh 生成的 mail.env 根本没有这个键——按脚本全新
+                    # 部署的机器一到放弃分支就 KeyError 崩溃（systemd 每 60 秒重启、
+                    # 永远走不到 _save_state），且审计里还写着 "admin alerted"。
+                    # 现在回退到 SMTP_USER，发不出去就在审计里如实写明。
+                    admin = (os.environ.get("PWMGR_ADMIN_EMAIL")
+                             or os.environ.get("PWMGR_SMTP_USER") or "")
+                    alerted = False
+                    if not admin:
+                        log.error("PWMGR_ADMIN_EMAIL / PWMGR_SMTP_USER 均未配置："
+                                  "DELIVER_GIVEUP 告警无法发送")
+                    else:
+                        try:
+                            _smtp_send(admin,
+                                       "找回邮件无法投递（需人工处理）",
+                                       f"一封找回请求邮件连续 {n} 轮投递失败，已放弃自动处理"
+                                       "（邮件保持未读）。请检查 mail.env 的 SMTP 配置或网络，"
+                                       "修复后让用户重发申请。")
+                            alerted = True
+                        except Exception:
+                            log.exception("管理员告警发送失败")
                     forgot.audit("DELIVER_GIVEUP", channel="email", sender=sender,
                                  detail=f"delivery failed {n} consecutive rounds, "
-                                        f"mail kept unread, admin alerted")
-                _save_state(seen, retries)
+                                        f"mail kept unread, "
+                                        f"admin {'alerted' if alerted else 'NOT alerted'}")
+                _save_state_safe(seen, retries)
                 continue
             if kind == "handled":
                 imap.store(num, "+FLAGS", "\\Seen")
@@ -422,13 +452,13 @@ def main() -> int:
                 if processed >= _MAX_PROCESSED_PER_RUN:
                     # 审计 R5：cap 触发 break 不走分支尾部的 _save_state，
                     # 本轮 seen/retries 变更必须先落盘
-                    _save_state(seen, retries)
+                    _save_state_safe(seen, retries)
                     log.info("per-run processing cap reached (%d)", processed)
                     break
             else:   # unrelated：保持未读，仅记入去重状态
                 seen[mid] = time.time()
                 retries.pop(mid, None)
-            _save_state(seen, retries)
+            _save_state_safe(seen, retries)
         return 0
     finally:
         try:

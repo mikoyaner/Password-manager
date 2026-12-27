@@ -32,14 +32,24 @@ public class VaultHolder {
         String password;
         byte[] key;   // Argon2id 派生结果，保存时复用（视为不可变，对外只出副本）
         byte[] salt;  // vault.enc 文件头 salt（key 与它绑定）
+        /** 会话"代数"：每当库对象或密钥被整体替换（解锁 / 拉取覆盖 / 改库密码）就换一个新值。
+         *  后台线程拿到的快照记着自己那一代，落盘前比对，不一致说明会话已被换掉，
+         *  手里的库内容和密钥都已过期，不得再写盘（审计 A3）。 */
+        long gen;
 
-        Session(Vault v, String p, byte[] k, byte[] s) {
+        Session(Vault v, String p, byte[] k, byte[] s, long g) {
             vault = v;
             password = p;
             key = k;
             salt = s;
+            gen = g;
         }
     }
+
+    /** 代数计数器（实例锁内递增，永不回绕到已用值）。 */
+    private long genCounter = 0;
+
+    private long nextGen() { return ++genCounter; }
 
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private volatile String currentVid;
@@ -74,7 +84,7 @@ public class VaultHolder {
      *  这个回调，必须借 Service。 */
     public void unlock(String vid, Vault v, String pw, byte[] key, byte[] salt) {
         synchronized (lock) {
-            sessions.put(vid, new Session(v, pw, copy(key), copy(salt)));
+            sessions.put(vid, new Session(v, pw, copy(key), copy(salt), nextGen()));
             currentVid = vid;
         }
         LockService.start(appCtx);   // 让 Service 在"划走最近任务"时收到 onTaskRemoved
@@ -108,6 +118,13 @@ public class VaultHolder {
 
     public Vault getVault() {
         String vid = currentVid;
+        Session s = vid == null ? null : sessions.get(vid);
+        return s == null ? null : s.vault;
+    }
+
+    /** 指定 vid 的已解锁库对象（不改变 currentVid）；未解锁返回 null。
+     *  拉取覆盖需要在原 Vault 的监视器锁内完成，才能与自动填充落库串行。 */
+    public Vault vaultOf(String vid) {
         Session s = vid == null ? null : sessions.get(vid);
         return s == null ? null : s.vault;
     }
@@ -153,28 +170,51 @@ public class VaultHolder {
     }
 
     /** 不可变的会话快照（审计报告 S1：自动填充在单线程 executor 排队期间，
-     *  用户可能切库/换会话——必须全程使用同一份 vid+vault+key+salt）。 */
+     *  用户可能切库/换会话——必须全程使用同一份 vid+vault+key+salt）。
+     *  gen 记录快照属于哪一代会话：写盘前用 isCurrent(snap) 复核（审计 A3）。 */
     public static class Snapshot {
         public final String vid;
         public final Vault vault;
         public final byte[] key;
         public final byte[] salt;
+        public final long gen;
 
-        Snapshot(String vid, Vault v, byte[] k, byte[] s) {
+        Snapshot(String vid, Vault v, byte[] k, byte[] s, long g) {
             this.vid = vid;
             this.vault = v;
             this.key = k;
             this.salt = s;
+            this.gen = g;
         }
     }
 
-    /** 同一锁内原子返回整份会话快照（vid+vault+key+salt）；未解锁返回 null。 */
+    /** 同一锁内原子返回整份会话快照（vid+vault+key+salt+gen）；未解锁返回 null。 */
     public Snapshot snapshot() {
         synchronized (lock) {
             String vid = currentVid;
             Session s = vid == null ? null : sessions.get(vid);
             if (s == null) return null;
-            return new Snapshot(vid, s.vault, s.key.clone(), s.salt.clone());
+            return new Snapshot(vid, s.vault, s.key.clone(), s.salt.clone(), s.gen);
+        }
+    }
+
+    /** 快照是否仍是当前会话（同 vid、同代数）。后台线程写盘前必须复核：
+     *  排队期间若发生了拉取覆盖 / 改库密码 / 重新解锁，手里的内容和密钥都已过期，
+     *  只比对 vid 是不够的——那几种操作都不会改 vid（审计 A3）。 */
+    public boolean isCurrent(Snapshot snap) {
+        synchronized (lock) {
+            if (snap == null) return false;
+            if (!snap.vid.equals(currentVid)) return false;
+            Session s = sessions.get(snap.vid);
+            return s != null && s.gen == snap.gen;
+        }
+    }
+
+    /** 某库当前会话的代数；该库未解锁返回 -1。 */
+    public long generation(String vid) {
+        synchronized (lock) {
+            Session s = vid == null ? null : sessions.get(vid);
+            return s == null ? -1 : s.gen;
         }
     }
 
@@ -207,6 +247,7 @@ public class VaultHolder {
                 s.key = copy(key);
                 s.salt = copy(salt);
                 wipe(oldKey); wipe(oldSalt);   // 被替换掉的旧密钥即刻消失
+                s.gen = nextGen();
             }
         }
     }
@@ -223,6 +264,7 @@ public class VaultHolder {
                 s.key = copy(key);
                 s.salt = copy(salt);
                 wipe(oldKey); wipe(oldSalt);
+                s.gen = nextGen();              // 库对象整体换掉：旧快照作废
             }
         }
     }

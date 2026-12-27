@@ -6,7 +6,7 @@ import android.view.LayoutInflater;
 import android.view.View;
 import android.widget.CheckBox;
 import android.widget.EditText;
-import android.widget.ListView;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -20,13 +20,14 @@ import java.util.ArrayList;
 import java.util.Base64;
 
 /**
- * 首页（v2.3）：三按钮 —— 打开本地库 / 新建本地库 / 登录服务器拉取，外加本地库列表。
+ * 首页（v2.3）：三个入口 —— 打开本地库 / 新建本地库 / 登录服务器拉取，外加本地库列表。
  * 镜像电脑端首页。替代旧 UnlockActivity 成为 LAUNCHER 入口。
  */
 public class HomeActivity extends AppCompatActivity {
 
     private Storage storage;
-    private ListView vaultList;
+    private LinearLayout vaultList;
+    private TextView vaultCount, vaultEmpty;
     private boolean autofillUnlock;   // 由自动填充的认证 PendingIntent 拉起
 
     @Override
@@ -37,46 +38,45 @@ public class HomeActivity extends AppCompatActivity {
         autofillUnlock = getIntent() != null
                 && getIntent().getBooleanExtra("autofill_unlock", false);
         vaultList = findViewById(R.id.vault_list);
+        vaultCount = findViewById(R.id.vault_count);
+        vaultEmpty = findViewById(R.id.vault_empty);
 
         findViewById(R.id.open_local).setOnClickListener(v -> pickLocalVault());
         findViewById(R.id.new_local).setOnClickListener(v -> newLocalVault());
         findViewById(R.id.pull_cloud).setOnClickListener(v -> startPullCloud());
-        findViewById(R.id.refresh).setOnClickListener(v -> refreshVaultList());
+        findViewById(R.id.refresh).setOnClickListener(v -> {
+            refreshVaultList();
+            toast("已刷新");
+        });
         findViewById(R.id.menu_settings).setOnClickListener(v ->
                 startActivity(new Intent(this, SettingsActivity.class)));
-
-        vaultList.setOnItemClickListener((p, view, pos, id) -> {
-            JSONObject m = (JSONObject) view.getTag();
-            if (m != null) openExisting(m.optString("vid"));
-        });
-        // 长按删除本地库（只删本机文件，不动云端）
-        vaultList.setOnItemLongClickListener((p, view, pos, id) -> {
-            JSONObject m = (JSONObject) view.getTag();
-            if (m != null) confirmDeleteVault(m.optString("vid"), Account.localVaultLabel(m));
-            return true;
-        });
-    }
-
-    @Override
-    protected void onResume() {
-        super.onResume();
-        refreshVaultList();
     }
 
     // ---- 本地库列表 ----
     private void refreshVaultList() {
         ArrayList<JSONObject> metas = storage.listVaults();
-        ArrayList<String> labels = new ArrayList<>();
-        for (JSONObject m : metas) labels.add(Account.localVaultLabel(m));
-        vaultList.setAdapter(new android.widget.ArrayAdapter<>(this,
-                android.R.layout.simple_list_item_1, labels) {
-            @Override
-            public View getView(int position, View convertView, android.view.ViewGroup parent) {
-                View v = super.getView(position, convertView, parent);
-                ((TextView) v).setTag(metas.get(position));
-                return v;
-            }
-        });
+        vaultList.removeAllViews();
+        for (JSONObject m : metas) {
+            final String vid = m.optString("vid");
+            View it = LayoutInflater.from(this).inflate(R.layout.item_vault, vaultList, false);
+            String label = m.isNull("label") ? "" : m.optString("label", "");
+            String acct = m.optString("last_account", "");
+            ((TextView) it.findViewById(R.id.v_title)).setText("库 #" + vid + (label.isEmpty() ? "" : " · " + label));
+            boolean neverUploaded = m.optBoolean("never_uploaded", true);
+            String sub = (acct.isEmpty() ? "未关联账号" : "@" + acct)
+                    + " · " + m.optInt("record_count", 0) + " 条"
+                    + (neverUploaded ? " · 未上传" : " · 已同步");
+            ((TextView) it.findViewById(R.id.v_sub)).setText(sub);
+            it.findViewById(R.id.v_badge).setVisibility(
+                    VaultHolder.get().isUnlocked(vid) ? View.VISIBLE : View.GONE);
+            it.setOnClickListener(v -> openExisting(vid));
+            // 右侧"⋯"：删除本地库（只删本机文件，不动云端）
+            it.findViewById(R.id.v_more).setOnClickListener(v ->
+                    confirmDeleteVault(vid, Account.localVaultLabel(m)));
+            vaultList.addView(it);
+        }
+        vaultCount.setText(metas.isEmpty() ? "" : metas.size() + " 个");
+        vaultEmpty.setVisibility(metas.isEmpty() ? View.VISIBLE : View.GONE);
     }
 
     private void pickLocalVault() {
@@ -108,7 +108,7 @@ public class HomeActivity extends AppCompatActivity {
         if (autofillUnlock) finish();
     }
 
-    /** 长按删除：永久删除本机 vaults/<vid>/，云端与其它库不受影响。 */
+    /** 删除：永久删除本机 vaults/<vid>/，云端与其它库不受影响。 */
     private void confirmDeleteVault(String vid, String label) {
         boolean isCurrent = vid.equals(VaultHolder.get().getVid());
         String extra = isCurrent ? "\n\n该库当前处于解锁状态，删除后会立即回到首页。" : "";
@@ -117,8 +117,16 @@ public class HomeActivity extends AppCompatActivity {
                         + "只删本机文件，不影响云端账号与云端历史库。" + extra
                         + "\n\n确定删除？")
                 .setPositiveButton("删除", (d, w) -> {
-                    storage.deleteVault(vid);
+                    // 审计 A5：先丢弃会话再删文件——顺序反了的话，删除期间自动填充仍可能
+                    // 拿着旧会话把 vault.enc 重新写出来；删除失败也要如实提示
                     VaultHolder.get().drop(vid);
+                    try {
+                        storage.deleteVault(vid);
+                    } catch (Exception e) {
+                        toast("删除失败: " + e.getMessage());
+                        refreshVaultList();
+                        return;
+                    }
                     if (vid.equals(storage.getLastVid())) storage.setLastVid("");
                     refreshVaultList();
                     toast("已删除本地库 #" + vid);
@@ -139,15 +147,15 @@ public class HomeActivity extends AppCompatActivity {
             String p = pw.getText().toString();
             if (p.length() < 8) { toast("密码库密码至少 8 位"); return; }
             if (!p.equals(pw2.getText().toString())) { toast("两次输入不一致"); return; }
-            try {
-                Storage.NewVault nv = storage.createVault(p, storage.getLastAccount());
-                VaultHolder.get().unlock(nv.vid, nv.vault, p, nv.key, nv.salt);
-                storage.setLastVid(nv.vid);
-                d.dismiss();
-                enterMain();
-            } catch (Exception e) {
-                toast("创建失败: " + e.getMessage());
-            }
+            final String fP = p;
+            // 审计 A7：派生 + 加密放到后台线程
+            Ui.runHeavy(this, "正在创建密码库…", () -> storage.createVault(fP, storage.getLastAccount()),
+                    nv -> {
+                        VaultHolder.get().unlock(nv.vid, nv.vault, fP, nv.key, nv.salt);
+                        storage.setLastVid(nv.vid);
+                        d.dismiss();
+                        enterMain();
+                    }, e -> toast("创建失败: " + e.getMessage()));
         });
         d.show();
     }
@@ -193,13 +201,13 @@ public class HomeActivity extends AppCompatActivity {
         toast("登录中…");
         new Thread(() -> {
             try {
-                SyncClient c = new SyncClient(storage.getServerUrl(), account, servicePwd,
-                        storage.getCertFingerprint().isEmpty() ? null : storage.getCertFingerprint());
+                SyncClient c = newClient(account, servicePwd);
                 JSONArray vaults = c.listVaults();
                 if (remember) SecretStore.saveServicePwd(this, account, servicePwd);
                 else SecretStore.deleteServicePwd(this, account);
                 storage.setLastAccount(account);
                 runOnUiThread(() -> {
+                    if (!alive()) return;
                     int k = vaults == null ? 0 : vaults.length();
                     if (k == 0) {
                         new AlertDialog.Builder(this).setTitle("登录成功")
@@ -211,11 +219,11 @@ public class HomeActivity extends AppCompatActivity {
                     pickCloudVault(account, servicePwd, vaults);
                 });
             } catch (SyncClient.AuthException e) {
-                runOnUiThread(() -> toast("用户名或用户密码错误"));
+                runOnUiThread(() -> { if (alive()) toast("用户名或用户密码错误"); });
             } catch (SyncClient.PinException e) {
-                runOnUiThread(() -> toast(e.getMessage()));
+                runOnUiThread(() -> { if (alive()) toast(e.getMessage()); });
             } catch (Exception e) {
-                runOnUiThread(() -> toast("连接失败: " + e.getMessage()));
+                runOnUiThread(() -> { if (alive()) toast("连接失败: " + e.getMessage()); });
             }
         }).start();
     }
@@ -239,19 +247,19 @@ public class HomeActivity extends AppCompatActivity {
 
     /** 下载指定云端份，再询问密码库密码解密，成功则落地为新本地 vid。 */
     private void downloadAndDecrypt(String account, String servicePwd, int cloudVid) {
+        toast("下载中…");
         new Thread(() -> {
             try {
-                SyncClient c = new SyncClient(storage.getServerUrl(), account, servicePwd,
-                        storage.getCertFingerprint().isEmpty() ? null : storage.getCertFingerprint());
+                SyncClient c = newClient(account, servicePwd);
                 JSONObject entry = c.getVault(cloudVid);
                 byte[] bytes = Base64.getDecoder().decode(entry.getString("ciphertext"));
-                runOnUiThread(() -> askVaultPasswordForCloud(bytes, account, cloudVid));
+                runOnUiThread(() -> { if (alive()) askVaultPasswordForCloud(bytes, account, cloudVid); });
             } catch (SyncClient.NotFoundException e) {
-                runOnUiThread(() -> toast("云端无该份或不属于本账号"));
+                runOnUiThread(() -> { if (alive()) toast("云端无该份或不属于本账号"); });
             } catch (SyncClient.AuthException e) {
-                runOnUiThread(() -> toast("用户密码错误"));
+                runOnUiThread(() -> { if (alive()) toast("用户密码错误"); });
             } catch (Exception e) {
-                runOnUiThread(() -> toast("下载失败: " + e.getMessage()));
+                runOnUiThread(() -> { if (alive()) toast("下载失败: " + e.getMessage()); });
             }
         }).start();
     }
@@ -268,21 +276,27 @@ public class HomeActivity extends AppCompatActivity {
                 .setNegativeButton("取消", null).create();
         Ui.keepOpen(d, () -> {
             String p = pw.getText().toString();
-            try {
+            if (p.isEmpty()) { toast("请输入密码库密码"); return; }
+            // 审计 A7：Argon2 派生 + 解密放到后台线程
+            Ui.runHeavy(this, "正在解密云端库…", () -> {
                 Crypto.Opened opened = Crypto.openVault(vaultEncBytes, p);
                 Vault parsed = Vault.fromJson(opened.plaintext);
                 String vid = storage.landNewVaultFromBytes(vaultEncBytes, parsed, account);
                 storage.logSync(vid, "登录拉取 ok @" + account + " 云端#" + cloudVid);
+                return new Object[]{vid, parsed, opened};
+            }, r -> {
+                String vid = (String) r[0];
+                Vault parsed = (Vault) r[1];
+                Crypto.Opened opened = (Crypto.Opened) r[2];
                 VaultHolder.get().unlock(vid, parsed, p, opened.key, opened.salt);
                 storage.setLastVid(vid);
                 storage.setLastAccount(account);
                 d.dismiss();
                 enterMain();
-            } catch (Crypto.UnlockException e) {
-                toast("密码库密码错误或数据损坏");
-            } catch (Exception e) {
-                toast("解密失败: " + e.getMessage());
-            }
+            }, e -> {
+                if (e instanceof Crypto.UnlockException) toast("密码库密码错误或数据损坏");
+                else toast("解密失败: " + e.getMessage());
+            });
         });
         d.show();
     }
@@ -316,20 +330,36 @@ public class HomeActivity extends AppCompatActivity {
     private void doRegister(String account, String servicePwd, String phone, String email) {
         new Thread(() -> {
             try {
-                SyncClient c = new SyncClient(storage.getServerUrl(), account, servicePwd,
-                        storage.getCertFingerprint().isEmpty() ? null : storage.getCertFingerprint());
+                SyncClient c = newClient(account, servicePwd);
                 c.register(servicePwd, email, phone, null, null, null);
                 storage.setLastAccount(account);
                 runOnUiThread(() -> {
+                    if (!alive()) return;
                     toast("注册成功，请登录拉取");
                     startPullCloud();
                 });
             } catch (SyncClient.UsernameTakenException e) {
-                runOnUiThread(() -> toast("用户名已被占用"));
+                runOnUiThread(() -> { if (alive()) toast("用户名已被占用"); });
             } catch (Exception e) {
-                runOnUiThread(() -> toast("注册失败: " + e.getMessage()));
+                runOnUiThread(() -> { if (alive()) toast("注册失败: " + e.getMessage()); });
             }
         }).start();
+    }
+
+    private SyncClient newClient(String account, String servicePwd) {
+        String fp = storage.getCertFingerprint();
+        return new SyncClient(storage.getServerUrl(), account, servicePwd, fp.isEmpty() ? null : fp);
+    }
+
+    /** 审计 A13：后台线程回到 UI 线程前先判界面还在不在。 */
+    private boolean alive() { return !isFinishing() && !isDestroyed(); }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // 审计 A2：回到前台先看上一次复制的内容是否已到清理时间（后台期间定时器不走）
+        ClipboardGuard.clearIfExpired(this);
+        refreshVaultList();
     }
 
     private void toast(String m) { Toast.makeText(this, m, Toast.LENGTH_SHORT).show(); }

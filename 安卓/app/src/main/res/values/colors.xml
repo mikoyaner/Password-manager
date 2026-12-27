@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 与桌面端 window/theme.py 的配色令牌同源（浅色）。深色见 values-night。 -->
+<resources>
+    <color name="window">#F3F5F7</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="surface2">#E8EDF1</color>
+    <color name="border">#DCE2E8</color>
+    <color name="text">#1A202C</color>
+    <color name="muted">#66727F</color>
+    <color name="primary">#0E7C7B</color>
+    <color name="on_primary">#FFFFFF</color>
+    <color name="on_primary_disabled">#B9DEDC</color>
+    <color name="primary_pressed">#095A59</color>
+    <color name="primary_soft">#D8EFED</color>
+    <color name="key">#6D28D9</color>
+    <color name="key_soft">#EDE9FE</color>
+    <color name="danger">#D3382C</color>
+    <color name="danger_soft">#FBE9E7</color>
+    <color name="warn">#A86200</color>
+    <color name="warn_soft">#FFF0D6</color>
+    <color name="disabled">#9AA5B1</color>
+    <color name="hero_end">#F3F5F7</color>
+    <!-- 状态栏图标用深色（浅色主题） -->
+    <bool name="light_status_bar">true</bool>
+</resources>

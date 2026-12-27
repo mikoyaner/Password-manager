@@ -11,6 +11,7 @@ import android.widget.Toast;
 
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.appcompat.widget.Toolbar;
 
 import org.json.JSONObject;
 
@@ -29,6 +30,13 @@ public class SettingsActivity extends AppCompatActivity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         setContentView(R.layout.activity_settings);
+        Toolbar toolbar = findViewById(R.id.toolbar);
+        setSupportActionBar(toolbar);
+        if (getSupportActionBar() != null) {
+            getSupportActionBar().setTitle("设置");
+            getSupportActionBar().setDisplayHomeAsUpEnabled(true);
+        }
+        toolbar.setNavigationOnClickListener(v -> finish());
         storage = new Storage(this);
 
         url = findViewById(R.id.server_url);
@@ -129,22 +137,28 @@ public class SettingsActivity extends AppCompatActivity {
         // 故整个 rekey 期间立"改密进行中"门禁，非 UI 线程的落库一律拒绝（见
         // VaultHolder.isRekeying 与 PwdMgrAutofillService）。
         final Vault v = holder.getVault();
+        if (v == null) { toast("请先在首页打开一个库"); return; }
         long now = System.currentTimeMillis();
         String today = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date(now));
         String oldDay = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date(v.pwdTime));
         final long fNow = now;
         final String fLabel = today.equals(oldDay) ? v.label : "改密 " + today;  // §5.3：跨天才换 label
+        // 审计 A3：门禁在【序列化之前】就立起来。此前是序列化完才置位，中间这段
+        // 自动填充仍可落库——落进去的记录不在本次快照里，随后的 rekey 写盘会把它挤掉
+        VaultHolder.setRekeying(true);
         final byte[] plain;
         final int recCount;
         try {
-            // 审计 R2：顶层字段名知识在 Vault.toJsonWith 一处，不再手写 JSON 键
-            plain = v.toJsonWith(fNow, fNow, fLabel);
-            recCount = v.activeRecords().size();
+            synchronized (v) {
+                // 审计 R2：顶层字段名知识在 Vault.toJsonWith 一处，不再手写 JSON 键
+                plain = v.toJsonWith(fNow, fNow, fLabel);
+                recCount = v.activeRecords().size();
+            }
         } catch (Exception e) {
+            VaultHolder.setRekeying(false);
             toast("序列化失败: " + e.getMessage());
             return;   // v 未被改动，无需回滚
         }
-        VaultHolder.setRekeying(true);   // 门禁起点：自此非 UI 线程落库一律拒绝
         toast("重新加密中…");
         new Thread(() -> {
             byte[] salt;
@@ -157,20 +171,23 @@ public class SettingsActivity extends AppCompatActivity {
                 blob = Crypto.encryptVault(plain, key, salt);
             } catch (Exception e) {
                 VaultHolder.setRekeying(false);
-                runOnUiThread(() -> toast("修改失败: " + e.getMessage()));
+                runOnUiThread(() -> { if (alive()) toast("修改失败: " + e.getMessage()); });
                 return;   // v/凭据/磁盘都不曾改动
             }
             runOnUiThread(() -> {
+                if (!alive()) { VaultHolder.setRekeying(false); return; }
                 try {
-                    // ① 写盘（原子写：tmp+fsync+rename，磁盘要么旧文件完好要么新文件完整）
-                    storage.saveVaultSnapshot(vid, blob, fNow, fNow, fLabel, recCount, true);
-                    // ② 会话凭据换新（内部会清零被替换的旧 key/salt）
-                    holder.setCredentials(newPwd, key, salt);
-                    // ③ 内存对象提交新元数据——①②③同在 UI 线程一条消息里，
-                    //    与 persist()/RecordEdit 保存天然串行，不存在交错窗口
-                    v.pwdTime = fNow;
-                    v.label = fLabel;
-                    v.touch();
+                    synchronized (v) {
+                        // ① 写盘（原子写：tmp+fsync+rename，磁盘要么旧文件完好要么新文件完整）
+                        storage.saveVaultSnapshot(vid, blob, fNow, fNow, fLabel, recCount, true);
+                        // ② 会话凭据换新（内部会清零被替换的旧 key/salt）
+                        holder.setCredentials(newPwd, key, salt);
+                        // ③ 内存对象提交新元数据——①②③同在 UI 线程一条消息里，
+                        //    与 persist()/RecordEdit 保存天然串行，不存在交错窗口
+                        v.pwdTime = fNow;
+                        v.label = fLabel;
+                        v.touch();
+                    }
                     storage.logSync(vid, "改密码库密码 label=" + fLabel + " (未同步)");
                     toast("密码库密码已修改（记得重新推送以更新云端）");
                 } catch (Exception e) {
@@ -190,8 +207,16 @@ public class SettingsActivity extends AppCompatActivity {
             toast("出于安全考虑只允许 https://host:port 形式的服务器地址");
             return;
         }
+        // 审计 A14：指纹只接受"空"或"64 位十六进制"（冒号/空格分隔、大小写均可）。
+        // 以前任何字符串都原样存下，到连接时才因比对失败而拒绝——用户在设置页
+        // 看到的是"已保存"，要等到同步时才发现服务器连不上，且提示不知所云
+        String fp = SyncClient.normalizePin(fingerprint.getText().toString().trim());
+        if (fp != null && !fp.isEmpty() && !fp.matches("[0-9a-f]{64}")) {
+            toast("证书指纹格式不对：应为 64 位十六进制（SHA-256），可带冒号分隔");
+            return;
+        }
         storage.setServerUrl(u);
-        storage.setCertFingerprint(fingerprint.getText().toString().trim());
+        storage.setCertFingerprint(fp == null ? "" : fp);
         int secs;
         try { secs = Integer.parseInt(clipSecs.getText().toString().trim()); }
         catch (Exception e) { secs = 30; }
@@ -210,11 +235,11 @@ public class SettingsActivity extends AppCompatActivity {
                 SyncClient c = new SyncClient(u, "health-check", "x", fp.isEmpty() ? null : fp);
                 JSONObject h = c.health();
                 boolean ok = "ok".equals(h.optString("status"));
-                runOnUiThread(() -> toast(ok ? "连接成功 · 服务器可达" : "响应异常"));
+                runOnUiThread(() -> { if (alive()) toast(ok ? "连接成功 · 服务器可达" : "响应异常"); });
             } catch (SyncClient.PinException e) {
-                runOnUiThread(() -> toast("证书指纹不匹配：" + e.getMessage()));
+                runOnUiThread(() -> { if (alive()) toast("证书指纹不匹配：" + e.getMessage()); });
             } catch (Exception e) {
-                runOnUiThread(() -> toast("连接失败: " + e.getMessage()));
+                runOnUiThread(() -> { if (alive()) toast("连接失败: " + e.getMessage()); });
             }
         }).start();
     }
@@ -254,11 +279,11 @@ public class SettingsActivity extends AppCompatActivity {
                     SecretStore.deleteServicePwd(this, account);
                 }
                 storage.setLastAccount(account);
-                runOnUiThread(() -> toast("用户密码已修改"));
+                runOnUiThread(() -> { if (alive()) toast("用户密码已修改"); });
             } catch (SyncClient.AuthException e) {
-                runOnUiThread(() -> toast("当前用户密码错误"));
+                runOnUiThread(() -> { if (alive()) toast("当前用户密码错误"); });
             } catch (Exception e) {
-                runOnUiThread(() -> toast("修改失败: " + e.getMessage()));
+                runOnUiThread(() -> { if (alive()) toast("修改失败: " + e.getMessage()); });
             }
         }).start();
     }
@@ -301,11 +326,11 @@ public class SettingsActivity extends AppCompatActivity {
                 SyncClient c = newClient(account, pwd);
                 c.deleteAccount();
                 SecretStore.deleteServicePwd(this, account);
-                runOnUiThread(() -> toast("账号已注销，云端库已全部删除"));
+                runOnUiThread(() -> { if (alive()) toast("账号已注销，云端库已全部删除"); });
             } catch (SyncClient.AuthException e) {
-                runOnUiThread(() -> toast("用户名或用户密码错误"));
+                runOnUiThread(() -> { if (alive()) toast("用户名或用户密码错误"); });
             } catch (Exception e) {
-                runOnUiThread(() -> toast("注销失败: " + e.getMessage()));
+                runOnUiThread(() -> { if (alive()) toast("注销失败: " + e.getMessage()); });
             }
         }).start();
     }
@@ -314,6 +339,9 @@ public class SettingsActivity extends AppCompatActivity {
         String fp = storage.getCertFingerprint();
         return new SyncClient(storage.getServerUrl(), account, servicePwd, fp.isEmpty() ? null : fp);
     }
+
+    /** 审计 A13：后台线程回到 UI 线程前先判界面还在不在。 */
+    private boolean alive() { return !isFinishing() && !isDestroyed(); }
 
     private EditText input(String hint, boolean password) {
         EditText e = new EditText(this);

@@ -140,8 +140,14 @@ def cleanup_if_due(now: float | None = None) -> None:
                     kept += 1
                     out.append(ln)
                 if removed:
-                    with open(path, "w", encoding="utf-8") as f:
+                    # 审计 S9：先写临时文件再原子替换。此前是 open(path, "w") 原地
+                    # 截断再写——写到一半崩溃/磁盘满，审计日志就只剩半截甚至空文件。
+                    tmp = path + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
                         f.writelines(out)
+                        f.flush()
+                        os.fsync(f.fileno())
+                    os.replace(tmp, path)
             with open(state, "w", encoding="utf-8") as f:
                 f.write(str(now))
             log.info("forgot audit cleanup: removed=%d kept=%d cut<=%s",
@@ -244,33 +250,48 @@ def _drop_pending_for_user(username: str) -> None:
                               if v.get("user") != username})
 
 
+# ---- 重发频率限制状态（forgot_resend.state）----
+# 审计 S6：此前这两个函数各自 open(path, "w") 非原子写、且读失败一律静默当空——
+# 写到一半崩溃会留下截断的 JSON，之后每轮都读失败 → 当空 → 重写，节流形同虚设
+# 且无人知晓。现在读失败区分"文件不存在（正常）"与"损坏（记日志）"，写统一走
+# write_json_atomic（tmp + fsync + rename）。
+
+def _resend_path() -> str:
+    return os.path.join(_data_dir(), "forgot_resend.state")
+
+
+def _load_resend_nolock() -> dict:
+    try:
+        with open(_resend_path(), encoding="utf-8") as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        return {}   # 首次运行无状态文件是正常态
+    except Exception:
+        # 损坏不能静默：本窗口内的重发计数丢失，"每用户每小时 3 次"本轮失效
+        log.exception("forgot_resend.state 损坏，按空状态继续")
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _write_resend_nolock(d: dict) -> None:
+    try:
+        write_json_atomic(_resend_path(), d)
+    except Exception:
+        log.exception("resend state save failed")
+
+
 def _resend_allowed(username: str) -> bool:
     """重发频率限制：每用户每小时最多 3 次（审计报告 P1-8 的 DoS 口）。"""
-    path = os.path.join(_data_dir(), "forgot_resend.state")
-    key = username
     now_ms = int(time.time() * 1000)
     with _file_lock():
-        try:
-            with open(path, encoding="utf-8") as f:
-                d = json.load(f)
-        except Exception:
-            d = {}
-        lst = [t for t in d.get(key, []) if now_ms - t < _RESEND_WINDOW_MS]
+        d = _load_resend_nolock()
+        lst = [t for t in d.get(username, []) if now_ms - t < _RESEND_WINDOW_MS]
         if len(lst) >= _RESEND_LIMIT:
-            _save = {**d, key: lst}
-            try:
-                with open(path, "w", encoding="utf-8") as f:
-                    json.dump(_save, f)
-            except Exception:
-                log.exception("resend state save failed")
+            _write_resend_nolock({**d, username: lst})
             return False
         lst.append(now_ms)
-        d[key] = lst
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(d, f)
-        except Exception:
-            log.exception("resend state save failed")
+        d[username] = lst
+        _write_resend_nolock(d)
         return True
 
 
@@ -281,14 +302,9 @@ def retract_resend(username: str) -> None:
     第 4 轮起 RESEND_LIMITED 直接把申请邮件标已读丢弃——
     SMTP 恢复后申请已永久丢失，重试/放弃机制全部失效。
     """
-    path = os.path.join(_data_dir(), "forgot_resend.state")
     now_ms = int(time.time() * 1000)
     with _file_lock():
-        try:
-            with open(path, encoding="utf-8") as f:
-                d = json.load(f)
-        except Exception:
-            return
+        d = _load_resend_nolock()
         lst = [t for t in d.get(username, []) if now_ms - t < _RESEND_WINDOW_MS]
         if lst:
             lst.pop()          # 撤销最近一次（即本轮 begin_reset 记入的那次）
@@ -296,11 +312,7 @@ def retract_resend(username: str) -> None:
             d[username] = lst
         else:
             d.pop(username, None)
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(d, f)
-        except Exception:
-            log.exception("resend state retract failed")
+        _write_resend_nolock(d)
 
 
 # ---- 核心流程 ----
@@ -470,6 +482,11 @@ def manual_reset(username: str, contact: str) -> tuple[str, str]:
     salt = auth.new_salt()
     verifier = auth.derive_verifier(temp, salt)
     store.set_service_pwd_and_stamp(username, verifier, salt, now_ms)
+    # 审计 S7：密码已被手动重置，此前签发给该用户的确认码必须一并作废——
+    # 否则旧确认码在 15 分钟有效期内仍可走两步流程，再用 commit_reset 的 CAS
+    # 以"手动重置后的哈希"为旧值再覆盖一次密码（与 change_service_pwd /
+    # commit_reset 两条路径的"改密即作废未确认码"语义不一致）。
+    _drop_pending_for_user(username)
     auth.invalidate_user_cache(username)   # 旧密码的验证缓存立即失效
     audit("RESET_OK", user=username, channel="manual", sender=contact,
           detail="admin manual reset, temp pwd delivered out-of-band")

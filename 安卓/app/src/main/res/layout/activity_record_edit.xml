@@ -1,80 +1,80 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:fillViewport="true">
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:background="@color/window">
 
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:padding="16dp">
+    <androidx.appcompat.widget.Toolbar android:id="@+id/toolbar" style="@style/Widget.PwdMgr.Toolbar"
+        android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="56dp" android:background="@color/window" />
 
-        <RadioGroup
-            android:id="@+id/type_group"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="horizontal">
-            <RadioButton android:id="@+id/type_login" android:layout_width="wrap_content"
-                android:layout_height="wrap_content" android:text="网站登录" android:checked="true" />
-            <RadioButton android:id="@+id/type_apikey" android:layout_width="wrap_content"
-                android:layout_height="wrap_content" android:text="API Key" android:layout_marginStart="16dp" />
-        </RadioGroup>
+    <ScrollView android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:fillViewport="true"
+        android:layout_marginTop="4dp">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="16dp">
 
-        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="标题 *" android:layout_marginTop="12dp" />
-        <EditText android:id="@+id/title" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:inputType="text" android:hint="例如 GitHub" />
+            <RadioGroup android:id="@+id/type_group" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="horizontal" android:background="@drawable/bg_card" android:padding="4dp">
+                <RadioButton android:id="@+id/type_login" style="@style/Radio.Segment" android:layout_width="0dp"
+                    android:layout_weight="1" android:layout_height="wrap_content" android:text="网站登录" android:checked="true" />
+                <RadioButton android:id="@+id/type_apikey" style="@style/Radio.Segment" android:layout_width="0dp"
+                    android:layout_weight="1" android:layout_height="wrap_content" android:text="API Key" android:layout_marginEnd="0dp" />
+            </RadioGroup>
 
-        <!-- 登录字段 -->
-        <LinearLayout android:id="@+id/login_fields" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:orientation="vertical">
-            <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:text="网站链接" android:layout_marginTop="8dp" />
-            <EditText android:id="@+id/url" android:layout_width="match_parent"
-                android:layout_height="wrap_content" android:inputType="textUri" android:hint="https://" />
-            <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:text="用户名" android:layout_marginTop="8dp" />
-            <EditText android:id="@+id/username" android:layout_width="match_parent"
-                android:layout_height="wrap_content" android:inputType="text" />
-            <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:text="密码" android:layout_marginTop="8dp" />
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:orientation="horizontal">
-                <EditText android:id="@+id/password" android:layout_width="0dp" android:layout_weight="1"
-                    android:layout_height="wrap_content" android:inputType="textPassword" />
-                <Button android:id="@+id/gen_password" android:layout_width="wrap_content"
-                    android:layout_height="wrap_content" android:text="生成" />
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical"
+                android:background="@drawable/bg_card" android:layout_marginTop="12dp" android:padding="16dp">
+            <TextView style="@style/Text.Label" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="标题 *" android:layout_marginTop="0dp" />
+
+                <EditText android:id="@+id/title" style="@style/EditText.Box" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:hint="例如 GitHub" android:inputType="textCapSentences" android:imeOptions="actionNext" android:singleLine="true" />
+
+                <LinearLayout android:id="@+id/login_fields" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
+            <TextView style="@style/Text.Label" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="网址" android:layout_marginTop="12dp" />
+
+                    <EditText android:id="@+id/url" style="@style/EditText.Box" android:layout_width="match_parent" android:layout_height="wrap_content"
+                        android:hint="https://" android:inputType="textUri" android:imeOptions="actionNext" android:singleLine="true" />
+            <TextView style="@style/Text.Label" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="用户名" android:layout_marginTop="12dp" />
+
+                    <EditText android:id="@+id/username" style="@style/EditText.Box" android:layout_width="match_parent" android:layout_height="wrap_content"
+                        android:hint="登录名 / 邮箱 / 手机号" android:inputType="text" android:imeOptions="actionNext" android:singleLine="true" />
+            <TextView style="@style/Text.Label" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="密码" android:layout_marginTop="12dp" />
+
+                    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical">
+                        <EditText android:id="@+id/password" style="@style/EditText.Box" android:layout_width="0dp" android:layout_weight="1"
+                            android:layout_height="wrap_content" android:hint="留空表示不保存密码" android:inputType="textPassword" android:singleLine="true" />
+                        <ImageButton android:id="@+id/eye_password" style="@style/Icon.Action" android:layout_width="44dp" android:layout_height="44dp"
+                            android:src="@drawable/ic_eye_off" android:contentDescription="显示或隐藏密码" />
+                        <Button android:id="@+id/gen_password" style="@style/Btn.Outlined.Small" android:layout_width="wrap_content"
+                            android:layout_height="wrap_content" android:text="生成" />
+                    </LinearLayout>
+                </LinearLayout>
+
+                <LinearLayout android:id="@+id/apikey_fields" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:orientation="vertical" android:visibility="gone">
+            <TextView style="@style/Text.Label" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="API Key *" android:layout_marginTop="12dp" />
+
+                    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical">
+                        <EditText android:id="@+id/apikey" style="@style/EditText.Box" android:layout_width="0dp" android:layout_weight="1"
+                            android:layout_height="wrap_content" android:hint="必填" android:inputType="textPassword" android:singleLine="true" />
+                        <ImageButton android:id="@+id/eye_apikey" style="@style/Icon.Action" android:layout_width="44dp" android:layout_height="44dp"
+                            android:src="@drawable/ic_eye_off" android:contentDescription="显示或隐藏 API Key" />
+                        <Button android:id="@+id/gen_apikey" style="@style/Btn.Outlined.Small" android:layout_width="wrap_content"
+                            android:layout_height="wrap_content" android:text="生成" />
+                    </LinearLayout>
+                </LinearLayout>
+            <TextView style="@style/Text.Label" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="备注" android:layout_marginTop="12dp" />
+
+                <EditText android:id="@+id/note" style="@style/EditText.Box" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:gravity="top" android:inputType="textMultiLine" android:minLines="3" android:hint="可选" />
             </LinearLayout>
+
+            <Button android:id="@+id/save" style="@style/Btn.Primary" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="16dp" android:text="保存" />
+            <Button android:id="@+id/cancel" style="@style/Btn.Outlined" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="8dp" android:text="取消" />
         </LinearLayout>
-
-        <!-- API Key 字段 -->
-        <LinearLayout android:id="@+id/apikey_fields" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone">
-            <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:text="API Key" android:layout_marginTop="8dp" />
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:orientation="horizontal">
-                <EditText android:id="@+id/apikey" android:layout_width="0dp" android:layout_weight="1"
-                    android:layout_height="wrap_content" android:inputType="textPassword" />
-                <Button android:id="@+id/gen_apikey" android:layout_width="wrap_content"
-                    android:layout_height="wrap_content" android:text="生成" />
-            </LinearLayout>
-        </LinearLayout>
-
-        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="备注" android:layout_marginTop="8dp" />
-        <EditText android:id="@+id/note" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:inputType="textMultiLine"
-            android:minLines="2" android:gravity="top" />
-
-        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:orientation="horizontal" android:layout_marginTop="16dp">
-            <Button android:id="@+id/save" android:layout_width="0dp" android:layout_weight="1"
-                android:layout_height="wrap_content" android:text="保存" />
-            <Button android:id="@+id/cancel" android:layout_width="0dp" android:layout_weight="1"
-                android:layout_height="wrap_content" android:text="取消" />
-        </LinearLayout>
-
-    </LinearLayout>
-</ScrollView>
+    </ScrollView>
+</LinearLayout>

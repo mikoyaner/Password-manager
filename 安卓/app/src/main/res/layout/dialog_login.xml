@@ -1,28 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent"
-    android:layout_height="wrap_content"
-    android:orientation="vertical"
-    android:padding="20dp">
-
-    <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:text="用户名（服务器账号）" />
-    <EditText android:id="@+id/account" android:layout_width="match_parent"
-        android:layout_height="wrap_content" android:inputType="text"
-        android:hint="登录名" />
-
-    <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:text="用户密码" android:layout_marginTop="8dp" />
-    <EditText android:id="@+id/service_pwd" android:layout_width="match_parent"
-        android:layout_height="wrap_content" android:inputType="textPassword" />
-
-    <CheckBox android:id="@+id/remember" android:layout_width="match_parent"
-        android:layout_height="wrap_content" android:text="记住用户密码"
-        android:checked="true" android:layout_marginTop="8dp" />
-
-    <Button android:id="@+id/forgot" style="?attr/borderlessButtonStyle"
-        android:layout_width="wrap_content" android:layout_height="wrap_content"
-        android:layout_gravity="center_horizontal" android:layout_marginTop="8dp"
-        android:text="忘记密码？" android:textColor="#1E88E5" />
-
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
+    <TextView style="@style/Text.Label" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="用户名（服务器账号）" />
+    <EditText android:id="@+id/account" style="@style/EditText.Box" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:hint="登录名" android:inputType="text" android:imeOptions="actionNext" android:singleLine="true" />
+    <TextView style="@style/Text.Label" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="用户密码" android:layout_marginTop="12dp" />
+    <EditText android:id="@+id/service_pwd" style="@style/EditText.Box" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:inputType="textPassword" android:imeOptions="actionDone" android:singleLine="true" />
+    <CheckBox android:id="@+id/remember" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="10dp"
+        android:text="记住用户密码（加密存本机）" android:checked="true" app:buttonTint="@color/ctl_tint" />
+    <Button android:id="@+id/forgot" style="?attr/borderlessButtonStyle" android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:layout_gravity="center_horizontal" android:layout_marginTop="8dp" android:text="忘记密码？" android:textColor="@color/primary" android:textAllCaps="false" />
 </LinearLayout>

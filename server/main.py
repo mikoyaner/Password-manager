@@ -90,19 +90,27 @@ def _startup() -> None:
 
 # ===== 请求模型 =====
 
+# 审计 S3：pwd_time 是客户端上报的毫秒时间戳，此前完全没有上界。SQLite INTEGER
+# 是有符号 64 位，超出范围的值会在驱动层抛 OverflowError → 500（未处理异常）。
+# 上界取 9999-12-31 的毫秒数：正常客户端永远够用，且远在 2**63 之内。
+_PWD_TIME_MAX = 253402300799999
+# label 是服务端只存不解析的短文本（客户端生成的"初始 2026-12-27"之类），限长防滥用
+_LABEL_MAX_LEN = 128
+
+
 class RegisterReq(BaseModel):
-    username: str
+    username: str = Field(min_length=1, max_length=64)
     service_pwd: str = Field(min_length=8, max_length=256)
-    email: str = ""
-    phone: str = ""
-    pwd_time: int | None = None
-    label: str | None = None
+    email: str = Field(default="", max_length=256)
+    phone: str = Field(default="", max_length=32)
+    pwd_time: int | None = Field(default=None, ge=0, le=_PWD_TIME_MAX)
+    label: str | None = Field(default=None, max_length=_LABEL_MAX_LEN)
     ciphertext: str | None = None
 
 
 class PutVaultReq(BaseModel):
-    pwd_time: int
-    label: str | None = None
+    pwd_time: int = Field(ge=0, le=_PWD_TIME_MAX)
+    label: str | None = Field(default=None, max_length=_LABEL_MAX_LEN)
     ciphertext: str
 
 
@@ -268,15 +276,22 @@ def register(req: RegisterReq, request: Request):
         )
     except sqlite3.IntegrityError as e:
         auth.record_failure(ip)
-        # 唯一索引兜底并发：联系方式冲突与用户名冲突分别提示
-        if "uniq" in str(e).lower():
+        # 唯一索引兜底并发：联系方式冲突与用户名冲突分别提示。
+        # 联系方式查重走的是部分唯一索引 idx_users_email_uniq / idx_users_phone_uniq，
+        # 报错文本里带 "_uniq"；用户名是列级 UNIQUE，报错文本是 "users.username"。
+        # 此前用 "uniq" in ... 判断——"users.username" 不含 uniq 所以碰巧没误判，
+        # 但判据与实际索引名脱钩，索引一改名就静默走错分支（审计 S10）。
+        if "_uniq" in str(e).lower():
             log.info("register conflict: contact taken"); raise HTTPException(status_code=409, detail={"error": "register_conflict"})
         raise HTTPException(status_code=409, detail={"error": "register_conflict"})
     except Exception as e:
+        # 审计 S4：内部异常文本不回传客户端（可能带表名/路径/驱动细节），只进日志
         auth.record_failure(ip)
-        raise HTTPException(status_code=500, detail={"error": "db_error", "msg": str(e)})
+        log.exception("register: db error")
+        raise HTTPException(status_code=500, detail={"error": "db_error"})
 
-    auth.clear_failures(ip)
+    # 审计 S5：成功不再清 IP 键的失败计数（它只随 15 分钟窗口过期）。此前这里
+    # 与 basic_auth 成功分支都会 clear_failures(ip)，等于给爆破者留了"清零"按钮。
     return {"created_at": created_at, "first_vid": first_vid}
 
 
@@ -306,15 +321,22 @@ def put_vault(req: PutVaultReq,
               username: str = Depends(auth.basic_auth)):
     # 多版本：每次上传 = 新增一行；服务端按 upload_time 保留该用户最新 5 份，超了删最旧。
     # 不做时钟/同日校验；属主(username)与 upload_time 仅存 DB 列，不进密文。
+    # pwd_time / label 的范围校验在 PutVaultReq 模型层完成（审计 S3：越界 → 422，
+    # 不再以 OverflowError 变成 500）。
     raw = _decode_cipher(req.ciphertext)
     sha256_hex = hashlib.sha256(raw).hexdigest()
-    result = store.put_vault(
-        username=username,
-        pwd_time=req.pwd_time,
-        label=req.label,
-        ciphertext=raw,
-        ciphertext_sha256=sha256_hex,
-    )
+    try:
+        result = store.put_vault(
+            username=username,
+            pwd_time=req.pwd_time,
+            label=req.label,
+            ciphertext=raw,
+            ciphertext_sha256=sha256_hex,
+        )
+    except sqlite3.Error:
+        # 审计 S3：数据库层异常不把驱动文本回给客户端；客户端按 5xx 提示"稍后重试"
+        log.exception("put_vault: db error user=%s", username)
+        raise HTTPException(status_code=500, detail={"error": "db_error"})
     return result
 
 

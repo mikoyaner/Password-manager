@@ -2,6 +2,7 @@ package com.pwdmgr;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.util.Log;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -54,8 +55,9 @@ public class Storage {
     }
 
     public File vaultFile(String vid) { return vaultFile(vid, true); }
-    private File metaFile(String vid) { return new File(vidDir(vid, true), META_FILE); }
-    private File logFile(String vid) { return new File(vidDir(vid, true), LOG_FILE); }
+    // 只取路径、不顺手建目录：读写路径都不该把已删除的库目录重新造出来（审计 A5）
+    private File metaFile(String vid) { return new File(vidDir(vid, false), META_FILE); }
+    private File logFile(String vid) { return new File(vidDir(vid, false), LOG_FILE); }
 
     // ---- 库列表 ----
 
@@ -106,9 +108,12 @@ public class Storage {
 
     public boolean vaultExists(String vid) { return vaultFile(vid, false).exists(); }
 
-    /** 永久删除本地库目录（不影响云端）。 */
-    public void deleteVault(String vid) {
-        deleteRecursive(vidDir(vid, false));
+    /** 永久删除本地库目录（不影响云端）。审计 A5：删不干净必须让调用方知道——
+     *  以前静默吞掉失败，界面提示"已删除"而目录还在，下次启动库里又出现。 */
+    public void deleteVault(String vid) throws IOException {
+        File d = vidDir(vid, false);
+        deleteRecursive(d);
+        if (d.exists()) throw new IOException("部分文件未能删除，本地库仍在");
     }
 
     private static void deleteRecursive(File f) {
@@ -130,12 +135,21 @@ public class Storage {
             byte[] b = Files.readAllBytes(f.toPath());
             return new JSONObject(new String(b, StandardCharsets.UTF_8));
         } catch (Exception e) {
+            // 审计 A6：meta.json 损坏（截断/半截写入）时先原样挪走再按空处理。
+            // 以前直接当空返回，下一次保存就用"空 + 本次字段"覆盖，坏文件无声消失、
+            // created_at / last_account / never_uploaded 全丢且无从追查。
+            File bak = new File(f.getParentFile(), META_FILE + ".corrupt." + System.currentTimeMillis());
+            boolean moved = f.renameTo(bak);
+            Log.w("PwdMgr", "vault " + vid + " meta.json unreadable (" + e.getClass().getSimpleName()
+                    + "), " + (moved ? "backed up to " + bak.getName() : "backup rename failed"));
             return new JSONObject();
         }
     }
 
     public void saveMeta(String vid, JSONObject meta) {
         try {
+            // 不在这里建目录：createVault / landNewVaultFromBytes 已显式创建；
+            // 其它保存路径都先写 vault.enc（目录不存在会在那一步失败），不会只剩 meta 的幽灵库
             writeAtomic(metaFile(vid), meta.toString(2).getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) {
             throw new RuntimeException("写 meta 失败: " + e.getMessage());
@@ -172,7 +186,9 @@ public class Storage {
         byte[] salt = Crypto.newSalt();
         byte[] key = Crypto.deriveKey(password, salt,
                 Crypto.ARGON_M, Crypto.ARGON_T, Crypto.ARGON_P);
-        writeAtomic(vaultFile(vid), Crypto.encryptVault(v.toJson(), key, salt));
+        //noinspection ResultOfMethodCallIgnored
+        vidDir(vid, true).mkdirs();
+        writeAtomic(vaultFile(vid, false), Crypto.encryptVault(v.toJson(), key, salt));
         JSONObject meta = new JSONObject();
         meta.put("vid", vid);
         meta.put("pwd_time", now);
@@ -202,11 +218,9 @@ public class Storage {
     public OpenedVault loadVaultEx(String vid, String password) throws Exception {
         File f = vaultFile(vid, false);
         if (!f.exists()) {
-            // 文件缺失：给出一组可用的 key/salt，首次保存时据此创建文件
-            byte[] salt = Crypto.newSalt();
-            byte[] key = Crypto.deriveKey(password, salt,
-                    Crypto.ARGON_M, Crypto.ARGON_T, Crypto.ARGON_P);
-            return new OpenedVault(new Vault(), key, salt);
+            // 加密文件缺失必须报错（与桌面端一致）。以前返回"空库 + 全新密钥"，界面上看是
+            // 一个空库，用户接着新增就会在原编号下写出新文件——看起来像所有记录凭空消失。
+            throw new IOException("本地库 #" + vid + " 的加密文件不存在（可能已被删除或移动）");
         }
         byte[] blob = Files.readAllBytes(f.toPath());
         Crypto.Opened o = Crypto.openVault(blob, password);
@@ -216,7 +230,7 @@ public class Storage {
     public Vault loadVault(String vid, String password)
             throws IOException, Crypto.UnlockException, JSONException {
         File f = vaultFile(vid, false);
-        if (!f.exists()) return new Vault();
+        if (!f.exists()) throw new IOException("本地库 #" + vid + " 的加密文件不存在");
         byte[] blob = Files.readAllBytes(f.toPath());
         return Vault.fromJson(Crypto.decryptVault(blob, password));
     }
@@ -224,16 +238,21 @@ public class Storage {
     /** 保存：复用会话 key/salt。任何本地改动默认标记"未同步"，直到推送成功。 */
     public void saveVault(String vid, Vault v, byte[] key, byte[] salt,
                           Boolean neverUploaded) throws Exception {
-        writeAtomic(vaultFile(vid), Crypto.encryptVault(v.toJson(), key, salt));
-        JSONObject meta = loadMeta(vid);
-        meta.put("vid", vid);
-        meta.put("pwd_time", v.pwdTime);
-        meta.put("modified_at", v.modifiedAt);
-        meta.put("label", v.label == null ? JSONObject.NULL : v.label);
-        meta.put("record_count", v.activeRecords().size());
-        meta.put("never_uploaded", neverUploaded == null ? true : neverUploaded);
-        if (!meta.has("created_at")) meta.put("created_at", System.currentTimeMillis());
-        saveMeta(vid, meta);
+        // 审计 A3 附带：序列化 → 加密 → 写盘 → 写 meta 整体在 Vault 监视器内，与自动填充
+        // 落库、改库密码的写盘（同样在该锁内）串行。否则两边的快照都可能不含对方刚加的
+        // 记录，后写覆盖先写，文件里少一条（内存里仍有，要到下一次保存才补回）。
+        synchronized (v) {
+            writeAtomic(vaultFile(vid, false), Crypto.encryptVault(v.toJson(), key, salt));
+            JSONObject meta = loadMeta(vid);
+            meta.put("vid", vid);
+            meta.put("pwd_time", v.pwdTime);
+            meta.put("modified_at", v.modifiedAt);
+            meta.put("label", v.label == null ? JSONObject.NULL : v.label);
+            meta.put("record_count", v.activeRecords().size());
+            meta.put("never_uploaded", neverUploaded == null ? true : neverUploaded);
+            if (!meta.has("created_at")) meta.put("created_at", System.currentTimeMillis());
+            saveMeta(vid, meta);
+        }
     }
 
     /**
@@ -244,7 +263,7 @@ public class Storage {
     public void saveVaultSnapshot(String vid, byte[] encryptedBlob, long pwdTime,
                                   long modifiedAt, String label, int recordCount,
                                   boolean neverUploaded) throws Exception {
-        writeAtomic(vaultFile(vid), encryptedBlob);
+        writeAtomic(vaultFile(vid, false), encryptedBlob);
         JSONObject meta = loadMeta(vid);
         meta.put("vid", vid);
         meta.put("pwd_time", pwdTime);
@@ -265,7 +284,7 @@ public class Storage {
     public void overwriteFromBytes(String vid, byte[] vaultEncBytes, Vault parsed,
                                    String lastAccount) throws Exception {
         long now = System.currentTimeMillis();
-        writeAtomic(vaultFile(vid), vaultEncBytes);
+        writeAtomic(vaultFile(vid, false), vaultEncBytes);
         JSONObject meta = loadMeta(vid);
         meta.put("vid", vid);
         meta.put("pwd_time", parsed.pwdTime);
@@ -283,7 +302,9 @@ public class Storage {
     public String landNewVaultFromBytes(byte[] vaultEncBytes, Vault parsed, String lastAccount) throws Exception {
         String vid = nextVid();
         long now = System.currentTimeMillis();
-        writeAtomic(vaultFile(vid), vaultEncBytes);
+        //noinspection ResultOfMethodCallIgnored
+        vidDir(vid, true).mkdirs();
+        writeAtomic(vaultFile(vid, false), vaultEncBytes);
         JSONObject meta = new JSONObject();
         meta.put("vid", vid);
         meta.put("pwd_time", parsed.pwdTime);
@@ -297,30 +318,33 @@ public class Storage {
         return vid;
     }
 
-    /** 原子写：临时文件 + sync + rename。 */
-    /** 审计报告 B3：全进程共享一把 IO 锁，串行化 vault.enc/meta 的原子写。 */
+    /** 原子写：临时文件 + fsync + rename。审计报告 B3：全进程共享一把 IO 锁，串行化 vault.enc/meta 的原子写。 */
     private static final Object VAULT_IO_LOCK = new Object();
 
     private static void writeAtomic(File target, byte[] data) throws IOException {
-        File parent = target.getParentFile();
-        if (parent != null && !parent.exists()) parent.mkdirs();
+        // 审计 A5：不在这里建目录——写操作不该把一个已被删除的库目录又造出来；
+        // 需要目录的调用方（createVault / saveMeta）自己先建。
+        File dir = target.getParentFile();
+        if (dir == null || !dir.isDirectory()) throw new IOException("目录不存在，未写入: " + target);
         // 审计报告 B3：tmp 名唯一（线程 id + 纳秒），并发保存不再互相踩踏
-        File tmp = new File(target.getParentFile(),
-                target.getName() + ".tmp." + Thread.currentThread().getId()
-                        + "-" + System.nanoTime());
+        File tmp = new File(dir, target.getName() + ".tmp." + Thread.currentThread().getId()
+                + "-" + System.nanoTime());
         synchronized (VAULT_IO_LOCK) {
-            try (FileOutputStream fos = new FileOutputStream(tmp)) {
-                fos.write(data);
-                fos.getFD().sync();
-            }
-            if (!tmp.renameTo(target)) {
-                // 同卷 rename 失败（极罕见）：退化为直接写目标（仍在锁内，串行安全）
-                try (FileOutputStream fos = new FileOutputStream(target)) {
+            try {
+                try (FileOutputStream fos = new FileOutputStream(tmp)) {
                     fos.write(data);
                     fos.getFD().sync();
                 }
-                //noinspection ResultOfMethodCallIgnored
-                tmp.delete();
+                // 审计 A5：rename 失败一律抛错，不再"退化为直接写目标"——
+                // 那条退路会先截断旧文件再写，中途断电/磁盘满就是把好文件换成半截文件。
+                if (!tmp.renameTo(target)) {
+                    throw new IOException("重命名失败，原文件未改动: " + target.getName());
+                }
+            } finally {
+                if (tmp.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    tmp.delete();      // 成功时 tmp 已被 rename 走；失败时清掉半成品
+                }
             }
         }
     }

@@ -1,67 +1,68 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:fillViewport="true">
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:background="@color/window">
 
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="vertical"
-        android:padding="16dp">
+    <androidx.appcompat.widget.Toolbar android:id="@+id/toolbar" style="@style/Widget.PwdMgr.Toolbar"
+        android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="56dp" android:background="@color/window" />
 
-        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="服务器地址" />
-        <EditText android:id="@+id/server_url" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:inputType="textUri"
-            android:hint="https://你的公网IP:8443" />
+    <ScrollView android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1" android:fillViewport="true">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical"
+            android:paddingLeft="16dp" android:paddingRight="16dp" android:paddingTop="4dp" android:paddingBottom="28dp">
+        <TextView style="@style/Text.Section" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="服务器与同步" android:layout_marginTop="20dp" />
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical"
+            android:background="@drawable/bg_card" android:padding="16dp">
+            <TextView style="@style/Text.Label" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="服务器地址" android:layout_marginTop="0dp" />
+                <EditText android:id="@+id/server_url" style="@style/EditText.Box" android:layout_width="match_parent"
+                    android:layout_height="wrap_content" android:hint="https://你的公网IP:8443" android:inputType="textUri" android:imeOptions="actionNext" android:singleLine="true" />
+            <TextView style="@style/Text.Label" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="证书指纹（自签 HTTPS 才需要）" android:layout_marginTop="12dp" />
+                <EditText android:id="@+id/cert_fp" style="@style/EditText.Box" android:layout_width="match_parent"
+                    android:layout_height="wrap_content" android:hint="SHA-256 指纹，64 位十六进制，可带冒号" android:inputType="text" android:imeOptions="actionNext" android:singleLine="true" />
+            <TextView style="@style/Text.Label" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="复制后自动清空剪贴板（秒，0 = 不清空）" android:layout_marginTop="12dp" />
+                <EditText android:id="@+id/clip_secs" style="@style/EditText.Box" android:layout_width="match_parent"
+                    android:layout_height="wrap_content" android:hint="30" android:inputType="number" />
+                <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:layout_marginTop="16dp">
+                    <Button android:id="@+id/save" style="@style/Btn.Primary" android:layout_width="0dp" android:layout_weight="1"
+                        android:layout_height="wrap_content" android:text="保存" />
+                    <Button android:id="@+id/test_conn" style="@style/Btn.Outlined" android:layout_width="0dp" android:layout_weight="1"
+                        android:layout_height="wrap_content" android:text="测试连接" android:layout_marginStart="8dp" />
+                </LinearLayout>
 
-        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="证书指纹 (自签 HTTPS 才需要)" android:layout_marginTop="8dp" />
-        <EditText android:id="@+id/cert_fp" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:inputType="text"
-            android:hint="SHA-256 指纹，见部署文档" />
-
-        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="剪贴板自动清空秒数" android:layout_marginTop="8dp" />
-        <EditText android:id="@+id/clip_secs" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:inputType="number" android:hint="30" />
-
-        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:orientation="horizontal" android:layout_marginTop="16dp">
-            <Button android:id="@+id/save" android:layout_width="0dp" android:layout_weight="1"
-                android:layout_height="wrap_content" android:text="保存" />
-            <Button android:id="@+id/test_conn" android:layout_width="0dp" android:layout_weight="1"
-                android:layout_height="wrap_content" android:text="测试连接" />
         </LinearLayout>
+        <TextView style="@style/Text.Section" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="当前密码库（仅本机，服务器无感）" android:layout_marginTop="20dp" />
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical"
+            android:background="@drawable/bg_card" android:padding="16dp">
+            <Button android:id="@+id/change_vault_pwd" style="@style/Btn.Outlined" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="0dp" android:text="修改密码库密码" />
+            <TextView style="@style/Text.Hint" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="改密前会先自动导出一份明文 CSV 备份到 App 外部目录。" android:layout_marginTop="8dp" />
 
-        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="本机库操作（仅影响当前已解锁的库，服务器无感）"
-            android:textStyle="bold" android:layout_marginTop="24dp" />
+        </LinearLayout>
+        <TextView style="@style/Text.Section" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="自动填充（系统级，仅解锁时可用）" android:layout_marginTop="20dp" />
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical"
+            android:background="@drawable/bg_card" android:padding="16dp">
+            <Button android:id="@+id/enable_autofill" style="@style/Btn.Outlined" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="0dp" android:text="设为系统自动填充服务" />
+            <TextView style="@style/Text.Hint" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:text="只对可信浏览器采信网站域名；其它应用按「标题 = 应用名」匹配，不保证都能弹出。" android:layout_marginTop="8dp" />
 
-        <Button android:id="@+id/change_vault_pwd" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:layout_marginTop="8dp"
-            android:text="修改密码库密码" />
+        </LinearLayout>
+        <TextView style="@style/Text.Section" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:text="服务器账号（需用户名与用户密码）" android:layout_marginTop="20dp" />
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical"
+            android:background="@drawable/bg_card" android:padding="16dp">
+            <Button android:id="@+id/change_pwd" style="@style/Btn.Outlined" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="0dp" android:text="修改用户密码" />
+            <Button android:id="@+id/delete_account" style="@style/Btn.Danger.Text" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="8dp" android:text="注销服务器账号" />
 
-        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="自动填充（系统级集成，仅本机库解锁时可用）"
-            android:textStyle="bold" android:layout_marginTop="24dp" />
-
-        <Button android:id="@+id/enable_autofill" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:layout_marginTop="8dp"
-            android:text="设为系统自动填充服务" />
-
-        <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:text="账号操作（需用户名与用户密码，走服务器）"
-            android:textStyle="bold" android:layout_marginTop="24dp" />
-
-        <Button android:id="@+id/change_pwd" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:layout_marginTop="8dp"
-            android:text="修改用户密码" />
-
-        <Button android:id="@+id/delete_account" android:layout_width="match_parent"
-            android:layout_height="wrap_content" android:layout_marginTop="8dp"
-            android:text="注销服务器账号" />
-
-    </LinearLayout>
-</ScrollView>
+        </LinearLayout>
+        </LinearLayout>
+    </ScrollView>
+</LinearLayout>

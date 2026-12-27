@@ -16,6 +16,7 @@ from typing import Optional
 from argon2 import low_level
 from fastapi import Header, HTTPException, Request
 
+import contacts
 import store
 
 # 规范 §2.2：verifier 派生参数与主密钥一致
@@ -25,10 +26,11 @@ _KDF_P = 4
 _HASH_LEN = 32
 _SALT_LEN = 16
 
-# 审计报告 C3：Argon2 每次 64MB 内存，全局并发上限防放大 DoS
-_ARGON2_SLOTS = threading.BoundedSemaphore(4)
+# 审计报告 C3：Argon2 每次 64MB 内存，全局并发上限防放大 DoS。
+# 闸门定义在 contacts（无项目内依赖），auth / contacts 共用同一把（审计 S1）。
+_ARGON2_SLOTS = contacts.ARGON2_SLOTS
 
-# D1：连续 5 次失败/IP 锁 15 分钟
+# D1：连续 5 次失败锁 15 分钟
 _ATTEMPT_MAX = 5
 _ATTEMPT_LOCK_SEC = 15 * 60
 _attempts: dict[str, list[float]] = {}
@@ -93,19 +95,40 @@ def _prune(ip: str) -> list[float]:
     return lst
 
 
-def check_rate_limit(ip: str) -> None:
-    """超阈值抛 429。"""
+def _attempt_key(ip: str, username: Optional[str]) -> str:
+    """失败计数的键（审计 S5，两层）：
+
+    - 没有可归属账号（Basic 格式错误、空凭据、**用户不存在**、注册冲突）→ ``ip``。
+      "用户不存在"必须留在 IP 键上：这条分支每次都跑一次同参数 Argon2（防时序
+      枚举用户名），若按用户名分键，攻击者每换一个不存在的用户名就多一次 64MiB
+      派生，C3 的放大防护会被绕空。
+    - 已存在用户的密码错误 → ``ip|用户名``（用户名小写归一）。
+
+    此前只有 IP 一层，且**任何一次成功登录都清空该 IP 的全部计数**：对目标账号
+    猜 4 次 → 用自家账号登一次清零 → 再猜 4 次……"连续 5 次锁 15 分钟"对定向
+    爆破形同虚设。现在成功只清"自己账号名下"的计数，动不了别人的。
+    """
+    u = (username or "").strip().lower()
+    return f"{ip}|{u}" if u else ip
+
+
+def check_rate_limit(ip: str, username: Optional[str] = None) -> None:
+    """超阈值抛 429。给了 username 时同时查 IP 键与 ``ip|username`` 键。"""
     with _limiter_lock:
-        lst = _prune(ip)
-        if len(lst) >= _ATTEMPT_MAX:
+        if len(_prune(ip)) >= _ATTEMPT_MAX:
+            raise HTTPException(status_code=429, detail={"error": "rate_limited"})
+        key = _attempt_key(ip, username)
+        if key != ip and len(_prune(key)) >= _ATTEMPT_MAX:
             raise HTTPException(status_code=429, detail={"error": "rate_limited"})
 
 
-def record_failure(ip: str) -> None:
+def record_failure(ip: str, username: Optional[str] = None) -> None:
+    """记一次失败。username 为 None / 空 → 记在 IP 键（见 _attempt_key）。"""
     now = time.time()
+    key = _attempt_key(ip, username)
     with _limiter_lock:
-        _attempts.setdefault(ip, []).append(now)
-        # 控制内存：条目过多时清掉已经自然解锁、长期没有新失败的 IP
+        _attempts.setdefault(key, []).append(now)
+        # 控制内存：条目过多时清掉已经自然解锁、长期没有新失败的键
         if len(_attempts) > 512:
             stale = [k for k, v in _attempts.items()
                      if not v or now - v[-1] > _ATTEMPT_LOCK_SEC]
@@ -113,9 +136,14 @@ def record_failure(ip: str) -> None:
                 _attempts.pop(k, None)
 
 
-def clear_failures(ip: str) -> None:
+def clear_failures(ip: str, username: Optional[str] = None) -> None:
+    """成功后清计数。**只清 username 对应的那一层**（username 为空则清 IP 键）。
+
+    basic_auth 成功时必须带上 username：不带就等于把 IP 键也清了，
+    "探测 4 个不存在的用户名 + 自家账号登一次"又能循环下去。
+    """
     with _limiter_lock:
-        _attempts.pop(ip, None)
+        _attempts.pop(_attempt_key(ip, username), None)
 
 
 # 通用滑动窗口限流（审计报告 P1-8/P1-9）：按 key 计数，超限抛 429。
@@ -207,8 +235,9 @@ def basic_auth(request: Request,
 
     cached = _pwd_cache_get(authorization)
     if cached is not None:
-        # 有效账号的高频请求不再重复 Argon2（审计报告 C3）
-        clear_failures(ip)
+        # 有效账号的高频请求不再重复 Argon2（审计报告 C3）。
+        # 只清该账号名下的失败计数，IP 键不动（审计 S5，见 _attempt_key）。
+        clear_failures(ip, cached)
         store.touch_last_login(cached)
         return cached
 
@@ -229,18 +258,22 @@ def basic_auth(request: Request,
 
     row = store.get_user_auth_row(username)
     if row is None:
-        # 与真实用户耗时对齐，避免用响应时间枚举用户名
+        # 与真实用户耗时对齐，避免用响应时间枚举用户名。
+        # 失败记在 IP 键（每换一个用户名就多一次 Argon2 的口子必须按 IP 封顶）。
         verify(pwd, _DUMMY_SALT, _DUMMY_HASH)
         record_failure(ip)
         raise HTTPException(status_code=401, detail={"error": "invalid_credentials"})
 
+    # 该账号在此 IP 下已连续失败达上限 → 不再为它跑 Argon2（先查后算）
+    check_rate_limit(ip, username)
+
     salt: bytes = row["service_pwd_salt"]
     expected: bytes = row["service_pwd_hash"]
     if not verify(pwd, salt, expected):
-        record_failure(ip)
+        record_failure(ip, username)
         raise HTTPException(status_code=401, detail={"error": "invalid_credentials"})
 
-    clear_failures(ip)
+    clear_failures(ip, username)
     _pwd_cache_put(authorization, username)
     store.touch_last_login(username)
     return username

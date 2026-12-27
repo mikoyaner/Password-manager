@@ -9,21 +9,25 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
+import java.util.Base64;
+import java.util.Locale;
 
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
-import java.util.Base64;
-
 /**
  * 同步客户端 v2.3（规范 §7）。
  *
  * - HTTP Basic 认证（username + 用户密码/服务密码）；无 token、无 revision、无乐观锁。
  * - 云端多版本：PUT 每次新增一份；GET /vaults 列 ≤5 份；GET /vault/{vid} 下载指定一份。
- * - 自签 HTTPS：信任链放行但连接后校验证书 SHA-256 指纹（pinning），不符拒绝发送任何数据。
+ * - 自签 HTTPS：信任链放行但【握手中】校验证书 SHA-256 指纹（pinning），不符握手即失败；
+ *   连接后再复核一次，任何情况下不符都拒绝发送应用层数据。
  * - 整库覆盖式：不做客户端合并。
+ * - 不跟随重定向（审计 A10）：Basic 凭据不会被转发到响应里给出的其它地址。
  */
 public class SyncClient {
 
@@ -46,13 +50,21 @@ public class SyncClient {
     private final String base;
     private final String username;
     private String servicePwd;
-    private final String certFingerprint; // 可为 null
+    private final String certFingerprint; // 规范化后（小写、无冒号），可为 null/空
 
     public SyncClient(String serverUrl, String username, String servicePwd, String certFingerprint) {
         this.base = serverUrl.replaceAll("/+$", "");
         this.username = username;
         this.servicePwd = servicePwd;
-        this.certFingerprint = certFingerprint;
+        this.certFingerprint = normalizePin(certFingerprint);
+    }
+
+    /** 指纹规范化：去掉冒号/空白并转小写。不是 64 位十六进制则原样保留——
+     *  这样后面比对必然失败 → 拒绝连接，绝不会因为"格式不对"而退化成放行。 */
+    public static String normalizePin(String fp) {
+        if (fp == null) return null;
+        String s = fp.trim().replaceAll("[:\\s]", "").toLowerCase(Locale.US);
+        return s.isEmpty() ? "" : s;
     }
 
     private String basicHeader() {
@@ -82,13 +94,18 @@ public class SyncClient {
             conn.setRequestMethod(method);
             conn.setConnectTimeout(30000);
             conn.setReadTimeout(30000);
+            // 审计 A10：禁止跟随重定向。 HttpURLConnection 默认对同协议 3xx 自动跟随，
+            // 跟随时会把 Authorization 头一并带到新地址（不同主机时部分实现会剥掉，但
+            // 同主机其它端口/路径不会）——一个被攻破或配置错误的服务器可以把用户密码
+            // 原样转发给第三方。规范要求客户端只与配置的那一个 origin 通话。
+            conn.setInstanceFollowRedirects(false);
             conn.setRequestProperty("Content-Type", "application/json");
             if (auth) conn.setRequestProperty("Authorization", basicHeader());
             if (conn instanceof HttpsURLConnection) {
                 configureTls((HttpsURLConnection) conn);
             }
             if (jsonBody != null) conn.setDoOutput(true);
-            // 先 TLS 握手 + 验指纹，通过后才发送任何应用层数据
+            // 先 TLS 握手（指纹在 TrustManager 里校验），通过后才发送任何应用层数据
             conn.connect();
             if (conn instanceof HttpsURLConnection) {
                 verifyFingerprint(conn);
@@ -99,6 +116,12 @@ public class SyncClient {
                 }
             }
             int status = conn.getResponseCode();
+            if (status >= 300 && status < 400) {
+                // 审计 A10：收到重定向一律视为错误，不跟随
+                String loc = conn.getHeaderField("Location");
+                throw new SyncException("服务器返回重定向 (" + status
+                        + (loc == null ? "" : " → " + loc) + ")，已拒绝：凭据不会被转发到其它地址");
+            }
             InputStream is = (status >= 200 && status < 400)
                     ? conn.getInputStream() : conn.getErrorStream();
             String body = is == null ? "" : readAll(is);
@@ -106,6 +129,11 @@ public class SyncClient {
         } catch (SyncException e) {
             throw e;
         } catch (Exception e) {
+            // 只有配置了指纹时才可能是 pin 失败；未配置指纹走系统信任链，
+            // 那里的 CertificateException 是"证书不受信"，不能误报成指纹不匹配
+            if (certFingerprint != null && !certFingerprint.isEmpty() && isPinFailure(e)) {
+                throw new PinException("服务器证书指纹不匹配，可能存在中间人攻击，已拒绝连接");
+            }
             throw new SyncException("无法连接服务器: " + e.getMessage());
         } finally {
             if (conn != null) conn.disconnect();
@@ -120,13 +148,50 @@ public class SyncClient {
         return new String(bo.toByteArray(), StandardCharsets.UTF_8);
     }
 
-    /** 自签证书 pinning：放行信任链，随后校验指纹；未配置指纹则用系统默认信任。 */
+    /** 异常链里是否带着我们抛出的指纹不匹配（握手阶段的 pin 失败会包在 SSLHandshakeException 里）。 */
+    private static boolean isPinFailure(Throwable e) {
+        int depth = 0;
+        for (Throwable t = e; t != null && depth < 8; t = t.getCause(), depth++) {
+            if (t instanceof PinException) return true;
+            if (t instanceof CertificateException) return true;
+        }
+        return false;
+    }
+
+    /** 指纹比对：对证书链叶子证书做 SHA-256，与配置值逐位比较。 */
+    private static void checkPin(Certificate[] certs, String pin) throws CertificateException {
+        if (certs == null || certs.length == 0) throw new CertificateException("无服务器证书");
+        try {
+            byte[] der = certs[0].getEncoded();
+            byte[] dig = java.security.MessageDigest.getInstance("SHA-256").digest(der);
+            StringBuilder sb = new StringBuilder();
+            for (byte b : dig) sb.append(String.format("%02x", b));
+            String actual = sb.toString();
+            if (!actual.equals(pin)) {
+                throw new CertificateException("服务器证书指纹不匹配");
+            }
+        } catch (CertificateException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new CertificateException("证书校验失败: " + e.getMessage());
+        }
+    }
+
+    /** 自签证书 pinning（审计 A15）：信任链放行，但把指纹校验放进 TrustManager——
+     *  握手阶段就校验，不匹配则握手直接失败，连接根本建立不起来。
+     *  此前是"先完全放行握手，连上后再比对"，比对虽然仍在发送任何应用数据之前，
+     *  但依赖 HttpURLConnection 的延迟发送实现细节；放进握手里不依赖任何实现细节。
+     *  未配置指纹时用系统默认信任（不经本方法）。 */
     private void configureTls(HttpsURLConnection conn) throws SyncException {
         if (certFingerprint == null || certFingerprint.isEmpty()) return;
+        final String pin = certFingerprint;
         try {
             TrustManager[] trustAll = new TrustManager[]{ new X509TrustManager() {
                 public void checkClientTrusted(java.security.cert.X509Certificate[] c, String a) {}
-                public void checkServerTrusted(java.security.cert.X509Certificate[] c, String a) {}
+                public void checkServerTrusted(java.security.cert.X509Certificate[] c, String a)
+                        throws CertificateException {
+                    checkPin(c, pin);
+                }
                 public java.security.cert.X509Certificate[] getAcceptedIssuers() {
                     return new java.security.cert.X509Certificate[0];
                 }
@@ -134,33 +199,22 @@ public class SyncClient {
             SSLContext ctx = SSLContext.getInstance("TLS");
             ctx.init(null, trustAll, new java.security.SecureRandom());
             conn.setSSLSocketFactory(ctx.getSocketFactory());
+            // 自签证书的 CN 未必等于访问用的 IP/域名，身份由指纹保证，不再按主机名校验
             conn.setHostnameVerifier((h, s) -> true);
         } catch (Exception e) {
             throw new SyncException("TLS 配置失败: " + e.getMessage());
         }
     }
 
-    /** 连接建立后校验服务器证书 SHA-256 指纹（十六进制，无冒号）。 */
+    /** 连接建立后复核指纹（纵深防御；正常情况下握手阶段已经校验过）。 */
     private void verifyFingerprint(HttpURLConnection conn) throws SyncException {
         if (certFingerprint == null || certFingerprint.isEmpty()) return;
         if (!(conn instanceof HttpsURLConnection)) return;
         try {
-            java.security.cert.Certificate[] certs =
-                    ((HttpsURLConnection) conn).getServerCertificates();
-            if (certs == null || certs.length == 0) throw new PinException("无服务器证书");
-            byte[] der = certs[0].getEncoded();
-            byte[] dig = java.security.MessageDigest.getInstance("SHA-256").digest(der);
-            StringBuilder sb = new StringBuilder();
-            for (byte b : dig) sb.append(String.format("%02x", b));
-            String actual = sb.toString();
-            String expect = certFingerprint.replaceAll(":", "").toLowerCase();
-            if (!actual.equalsIgnoreCase(expect)) {
-                throw new PinException("服务器证书指纹不匹配，可能存在中间人攻击，已拒绝连接");
-            }
-        } catch (SyncException e) {
-            throw e;
+            Certificate[] certs = ((HttpsURLConnection) conn).getServerCertificates();
+            checkPin(certs, certFingerprint);
         } catch (Exception e) {
-            throw new SyncException("证书校验失败: " + e.getMessage());
+            throw new PinException("服务器证书指纹不匹配，可能存在中间人攻击，已拒绝连接");
         }
     }
 

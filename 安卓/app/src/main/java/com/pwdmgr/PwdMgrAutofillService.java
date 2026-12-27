@@ -21,9 +21,15 @@ import android.widget.RemoteViews;
 
 import org.json.JSONObject;
 
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * 自动填充服务（Android Autofill 框架）。
@@ -32,6 +38,29 @@ import java.util.Locale;
  */
 public class PwdMgrAutofillService extends AutofillService {
 
+    /** 可信浏览器包名白名单（审计 A1，P0）。
+     *
+     *  Android 允许任意应用对自己的 WebView 调 setWebDomain() 把"当前网站"声明成任意域名，
+     * 结构里的 webDomain 并不是系统核验过的事实。若对任何应用都采信它，恶意应用只需
+     * 声明 webDomain=github.com 并画一个假登录页，就能让本服务把 GitHub 的密码送到它手里。
+     *  因此：只有白名单内浏览器包里的 WebView 节点，其 webDomain 才被采信；
+     *  其它应用（含自带 WebView 登录页的普通 App）一律不采信域名，退回到更严格的
+     *  "无网址记录 + 标题 = 应用名"匹配。代价是少数浏览器/内嵌网页不出现填充建议，
+     *  用户仍可手动复制粘贴。 */
+    private static final Set<String> TRUSTED_BROWSERS = new HashSet<>(Arrays.asList(
+            "com.android.browser",                 // AOSP Browser
+            "com.android.chrome", "com.chrome.beta", "com.chrome.dev", "com.chrome.canary",
+            "org.mozilla.firefox", "org.mozilla.firefox_beta", "org.mozilla.fennec_fdroid",
+            "org.mozilla.focus", "org.mozilla.klar", "org.mozilla.reference.browser",
+            "com.brave.browser", "com.brave.browser_beta", "com.brave.browser_nightly",
+            "com.duckduckgo.mobile.android", "com.duckduckgo.mobile.android.vpn",
+            "com.microsoft.emmx", "com.microsoft.emmx.beta", "com.microsoft.emmx.canary",
+            "com.opera.browser", "com.opera.mini.native", "com.opera.touch",
+            "com.sec.android.app.sbrowser",        // Samsung Internet
+            "com.vivaldi.browser", "com.kiwibrowser.browser", "com.stouty.privacy.browser",
+            "com.google.android.apps.chrome", "com.ecosia.android", "com.naver.browser",
+            "com.baidu.browser.inter", "com.UCMobile.intl", "com.UCMobile", "com.lemurbrowser.extensions.dev"));
+
     /** 审计报告 B5：单线程 executor 串行执行落库（避免并发保存/ANR）。 */
     private final java.util.concurrent.ExecutorService saveExecutor =
             java.util.concurrent.Executors.newSingleThreadExecutor();
@@ -39,8 +68,8 @@ public class PwdMgrAutofillService extends AutofillService {
     @Override
     public void onFillRequest(FillRequest request, CancellationSignal cancel, FillCallback callback) {
         List<FillContext> ctxs = request.getFillContexts();
-        AssistStructure structure = ctxs.get(ctxs.size() - 1).getStructure();
-        Parsed pf = parse(structure);
+        String pkg = lower(packageOf(ctxs.get(ctxs.size() - 1).getStructure()));
+        Parsed pf = parseAll(ctxs, pkg);
 
         if (pf.passwordId == null) { // 页面没有密码框，不参与
             callback.onSuccess(null);
@@ -67,8 +96,8 @@ public class PwdMgrAutofillService extends AutofillService {
         }
 
         try {
-            String pkg = lower(packageOf(structure));
             String domain = pf.webDomain == null ? "" : pf.webDomain.toLowerCase(Locale.US);
+            String appLabel = domain.isEmpty() ? appLabel(pkg) : null;
             Vault v = h.getVault();
             List<JSONObject> recs = v.activeRecords();
             int added = 0;
@@ -77,7 +106,7 @@ public class PwdMgrAutofillService extends AutofillService {
                 if ("apikey".equals(r.optString("type"))) continue;
                 String pass = r.isNull("password") ? "" : r.optString("password");
                 if (pass.isEmpty()) continue;
-                if (!matches(r, pkg, domain)) continue;
+                if (!matches(r, domain, appLabel)) continue;
                 String user = r.isNull("username") ? "" : r.optString("username");
                 Dataset.Builder ds = new Dataset.Builder(
                         presentation(r.optString("title") + " · " + user));
@@ -108,8 +137,8 @@ public class PwdMgrAutofillService extends AutofillService {
     @Override
     public void onSaveRequest(SaveRequest request, SaveCallback callback) {
         List<FillContext> ctxs = request.getFillContexts();
-        AssistStructure structure = ctxs.get(ctxs.size() - 1).getStructure();
-        Parsed pf = parse(structure);
+        String pkg = lower(packageOf(ctxs.get(ctxs.size() - 1).getStructure()));
+        Parsed pf = parseAll(ctxs, pkg);
         String pass = pf.passwordValue;
         if (pf.passwordId == null || TextUtils.isEmpty(pass)) {
             callback.onFailure("未捕获到密码");
@@ -121,9 +150,10 @@ public class PwdMgrAutofillService extends AutofillService {
             callback.onFailure("密码管理器未解锁");
             return;
         }
-        String pkg = packageOf(structure);
+        // 只有可信域名才会被记录；非浏览器应用捕获到的凭据不带网址，标题用应用名
         String url = TextUtils.isEmpty(pf.webDomain) ? "" : "https://" + pf.webDomain;
-        String title = !TextUtils.isEmpty(pf.webDomain) ? pf.webDomain : pkg;
+        String title = !TextUtils.isEmpty(pf.webDomain) ? pf.webDomain
+                : (appLabel(pkg) != null ? appLabel(pkg) : pkg);
         String user = pf.usernameValue == null ? "" : pf.usernameValue;
         // 审计报告 B5：落库放到单线程 executor（避免服务主线程 AES-GCM+全库重写
         // 造成 ANR），回调在落库**之后**诚实返回，不做"先成功后失败"
@@ -176,13 +206,20 @@ public class PwdMgrAutofillService extends AutofillService {
                     callback.onSuccess();   // 重复凭据：无事可做
                     return;
                 }
-                // 写盘前确认该库仍是当前解锁的库（S1）
-                if (!snap.vid.equals(h.getVid())) {
-                    callback.onFailure("会话已切换，请重新触发自动保存");
-                    return;
+                // 复核代数 + 写盘同样在 Vault 锁内（与 UI 线程的 persist / 改库密码写盘互斥）：
+                // 锁外"复核 → 写盘"之间仍可能插进一次改库密码的写盘，随后这里用旧密钥
+                // 密文把新文件覆盖掉（磁盘=旧密码、会话=新密码，下次新密码解不开）
+                synchronized (snap.vault) {
+                    // 写盘前确认该库仍是当前解锁的库（S1），且会话没有被整体换掉（A3：
+                    // 排队期间若发生拉取覆盖/改库密码/重新解锁，手里的库内容和密钥都已过期，
+                    // 只比对 vid 挡不住——那几种操作都不改 vid）
+                    if (!h.isCurrent(snap)) {
+                        callback.onFailure("密码库刚刚更新过，请重新触发自动保存");
+                        return;
+                    }
+                    storage.saveVaultSnapshot(snap.vid, blob, pwdTime, modifiedAt,
+                                              label, recCount, true);
                 }
-                storage.saveVaultSnapshot(snap.vid, blob, pwdTime, modifiedAt,
-                                          label, recCount, true);
                 storage.logSync(snap.vid, "自动捕获保存 " + fTitle + " / " + fUser);
                 callback.onSuccess();
             } catch (Exception e) {
@@ -213,21 +250,46 @@ public class PwdMgrAutofillService extends AutofillService {
         String webDomain;
     }
 
-    private Parsed parse(AssistStructure s) {
+    /** 遍历请求里的【全部】FillContext（审计 A9）：不少应用在聚焦输入框时会提交多份结构，
+     *  输入框可能只出现在其中一份里；只看最后一份会漏掉字段，表现为"该出现填充建议时没有"。
+     *  采用"最后一个含密码框的结构"，都没有则退回最后一份。 */
+    private Parsed parseAll(List<FillContext> ctxs, String pkg) {
+        boolean trustWeb = TRUSTED_BROWSERS.contains(pkg);
+        Parsed chosen = null;
+        Parsed last = null;
+        for (FillContext c : ctxs) {
+            if (c == null) continue;
+            AssistStructure st = c.getStructure();
+            if (st == null) continue;
+            Parsed p = parse(st, trustWeb);
+            last = p;
+            if (p.passwordId != null) chosen = p;
+        }
+        return chosen != null ? chosen : (last != null ? last : new Parsed());
+    }
+
+    private Parsed parse(AssistStructure s, boolean trustWeb) {
         Parsed p = new Parsed();
         for (int w = 0; w < s.getWindowNodeCount(); w++) {
             AssistStructure.WindowNode win = s.getWindowNodeAt(w);
             if (win == null) continue;
-            walk(win.getRootViewNode(), p);
+            walk(win.getRootViewNode(), p, trustWeb);
         }
         return p;
     }
 
-    private void walk(AssistStructure.ViewNode n, Parsed p) {
+    private void walk(AssistStructure.ViewNode n, Parsed p, boolean trustWeb) {
         if (n == null) return;
-        if (p.webDomain == null && n.getWebDomain() != null) p.webDomain = n.getWebDomain();
+        int imp = n.getImportantForAutofill();
+        if (imp == View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS) return;   // 连子树一起排除
+        // A1：域名只采信可信浏览器包里的 WebView 节点（见 TRUSTED_BROWSERS 注释）
+        if (trustWeb && p.webDomain == null && n.getWebDomain() != null
+                && "android.webkit.WebView".contentEquals(n.getClassName())) {
+            p.webDomain = n.getWebDomain();
+        }
         AutofillId id = n.getAutofillId();
-        if (id != null && n.getImportantForAutofill() != View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS) {
+        if (id != null && imp != View.IMPORTANT_FOR_AUTOFILL_NO
+                && imp != View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS) {
             String hint = lower(n.getHint());
             String cls = lower(n.getClassName());
             boolean isPass = hasHint(n, View.AUTOFILL_HINT_PASSWORD)
@@ -245,7 +307,20 @@ public class PwdMgrAutofillService extends AutofillService {
                 p.usernameValue = text(n);
             }
         }
-        for (int i = 0; i < n.getChildCount(); i++) walk(n.getChildAt(i), p);
+        for (int i = 0; i < n.getChildCount(); i++) walk(n.getChildAt(i), p, trustWeb);
+    }
+
+    /** 应用显示名（启动器里的名字）；查不到返回 null。用于非浏览器应用的"标题 = 应用名"匹配。 */
+    private String appLabel(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return null;
+        try {
+            PackageManager pm = getPackageManager();
+            ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+            CharSequence label = pm.getApplicationLabel(ai);
+            return label == null ? null : label.toString();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private static String packageOf(AssistStructure s) {
@@ -281,24 +356,26 @@ public class PwdMgrAutofillService extends AutofillService {
     }
 
     /**
-     * 记录是否与当前包名/域名相关。
-     * 域名必须按 host 边界匹配（相等或子域），绝不能用子串——否则
-     * example.com.evil.cn / notexample.com 这类仿冒域名也会拿到凭据。
+     * 记录是否与当前网站 / 应用相关（审计 A1）。
+     *
+     *  有可信域名时：域名按 host 边界匹配（相等或子域），绝不用子串——否则
+     *  example.com.evil.cn / notexample.com 这类仿冒域名也会拿到凭据；没有网址的记录只接受
+     *  标题与主机名完全相同。
+     *  没有可信域名时（非浏览器应用）：只接受"没有网址、且标题与应用显示名完全相同"的记录。
+     *  旧逻辑用包名最后一段做标题子串匹配（com.evil.login → 任何标题含 login 的记录都会
+     *  被端出），包名由对方应用自己定，等于让它自己挑记录，已删除。
      */
-    private static boolean matches(JSONObject r, String pkg, String domain) {
+    private static boolean matches(JSONObject r, String domain, String appLabel) {
         String title = lower(r.optString("title"));
+        String url = r.isNull("url") ? "" : r.optString("url").trim();   // A8：optString 对 null 返回 "null"
+        String recHost = normalizeHost(hostOf(url));
         if (!domain.isEmpty()) {
             String site = normalizeHost(domain);
-            String recHost = normalizeHost(hostOf(r.optString("url")));
             if (!site.isEmpty() && !recHost.isEmpty() && hostMatches(site, recHost)) return true;
-            // 没有网址的记录：只接受标题与主机名完全相同（不做子串兜底）
-            if (recHost.isEmpty() && !site.isEmpty() && site.equals(title)) return true;
+            return recHost.isEmpty() && url.isEmpty() && !site.isEmpty() && site.equals(title);
         }
-        if (!pkg.isEmpty()) {
-            String last = pkg.contains(".") ? pkg.substring(pkg.lastIndexOf('.') + 1) : pkg;
-            if (last.length() > 2 && title != null && title.contains(last)) return true;
-        }
-        return false;
+        String label = lower(appLabel);
+        return url.isEmpty() && label != null && !label.isEmpty() && label.equals(title);
     }
 
     /** a 与 b 是同一主机，或一方是另一方的子域。 */

@@ -1,29 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent"
-    android:layout_height="wrap_content"
-    android:orientation="vertical"
-    android:padding="16dp">
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:gravity="center_vertical">
-        <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:text="长度" />
-        <EditText android:id="@+id/gen_len" android:layout_width="70dp"
-            android:layout_height="wrap_content" android:inputType="number"
-            android:layout_marginStart="8dp" />
-        <CheckBox android:id="@+id/gen_symbols" android:layout_width="wrap_content"
-            android:layout_height="wrap_content" android:text="含符号" android:checked="true"
-            android:layout_marginStart="12dp" />
-        <Button android:id="@+id/gen_regen" android:layout_width="wrap_content"
-            android:layout_height="wrap_content" android:text="重新生成" />
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:padding="20dp">
+    <TextView style="@style/Text.Label" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="长度 / 字符集" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical">
+        <EditText android:id="@+id/gen_len" style="@style/EditText.Box" android:layout_width="84dp" android:layout_height="wrap_content" android:inputType="number" />
+        <CheckBox android:id="@+id/gen_symbols" android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="含符号"
+            android:checked="true" android:layout_marginStart="12dp" app:buttonTint="@color/ctl_tint" />
+        <Button android:id="@+id/gen_regen" style="@style/Btn.Outlined.Small" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:layout_marginStart="4dp" android:text="重新生成" />
     </LinearLayout>
-
-    <EditText android:id="@+id/gen_out" android:layout_width="match_parent"
-        android:layout_height="wrap_content" android:inputType="text"
-        android:textIsSelectable="true" android:layout_marginTop="8dp" />
-
+    <TextView style="@style/Text.Label" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="生成结果" android:layout_marginTop="12dp" />
+    <EditText android:id="@+id/gen_out" style="@style/EditText.Box" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:inputType="text" android:textIsSelectable="true" android:textSize="16sp" />
 </LinearLayout>

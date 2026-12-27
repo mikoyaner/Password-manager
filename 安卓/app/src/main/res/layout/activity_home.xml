@@ -1,68 +1,125 @@
 <?xml version="1.0" encoding="utf-8"?>
-<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:orientation="vertical"
-    android:padding="16dp">
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="@color/window" android:fillViewport="true">
 
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="密码管理器"
-        android:textSize="24sp"
-        android:textStyle="bold"
-        android:layout_marginTop="16dp"
-        android:layout_marginBottom="4dp" />
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:paddingBottom="28dp">
 
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="选择要打开的本地库，或新建一库 / 登录服务器拉取。"
-        android:layout_marginBottom="16dp" />
+        <!-- 头部 -->
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="horizontal" android:gravity="center_vertical" android:background="@drawable/bg_hero"
+            android:paddingLeft="20dp" android:paddingRight="8dp" android:paddingTop="22dp" android:paddingBottom="22dp">
+            <FrameLayout android:layout_width="56dp" android:layout_height="56dp"
+                android:background="@drawable/bg_circle" android:backgroundTint="@color/primary">
+                <ImageView android:layout_width="28dp" android:layout_height="28dp" android:layout_gravity="center"
+                    android:src="@drawable/ic_lock" android:tint="@color/on_primary" android:importantForAccessibility="no" />
+            </FrameLayout>
+            <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                android:orientation="vertical" android:layout_marginStart="14dp">
+                <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:text="密码管理器" android:textSize="24sp" android:textStyle="bold" android:textColor="@color/text" />
+                <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:text="本机加密 · 密码库密码只留在本机" android:textSize="12sp" android:textColor="@color/muted"
+                    android:layout_marginTop="2dp" />
+            </LinearLayout>
+            <ImageButton android:id="@+id/menu_settings" style="@style/Icon.Action"
+                android:layout_width="44dp" android:layout_height="44dp" android:src="@drawable/ic_settings"
+                android:contentDescription="设置" />
+        </LinearLayout>
 
-    <Button
-        android:id="@+id/open_local"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="打开本地库" />
+        <!-- 三个入口 -->
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical" android:background="@drawable/bg_card"
+            android:layout_marginLeft="16dp" android:layout_marginRight="16dp" android:layout_marginTop="16dp"
+            android:paddingTop="4dp" android:paddingBottom="4dp">
+            <LinearLayout android:id="@+id/open_local" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="horizontal" android:gravity="center_vertical" android:minHeight="64dp"
+                android:paddingLeft="14dp" android:paddingRight="10dp" android:background="?attr/selectableItemBackground"
+                android:clickable="true" android:focusable="true">
+                <FrameLayout android:layout_width="40dp" android:layout_height="40dp"
+                    android:background="@drawable/bg_circle" android:backgroundTint="@color/primary_soft">
+                    <ImageView android:layout_width="22dp" android:layout_height="22dp" android:layout_gravity="center"
+                        android:src="@drawable/ic_vault" android:tint="@color/primary" android:importantForAccessibility="no" />
+                </FrameLayout>
+                <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                    android:orientation="vertical" android:layout_marginStart="12dp">
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:text="打开本地库" android:textSize="15sp" android:textStyle="bold" android:textColor="@color/text" />
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:text="解锁一个已在本机的密码库" android:textSize="12sp" android:textColor="@color/muted" />
+                </LinearLayout>
+                <ImageView android:layout_width="20dp" android:layout_height="20dp" android:src="@drawable/ic_chevron_right"
+                    android:tint="@color/muted" android:importantForAccessibility="no" />
+            </LinearLayout>
+            <View android:layout_width="match_parent" android:layout_height="1dp"
+                android:layout_marginLeft="66dp" android:background="@drawable/divider" />
+            <LinearLayout android:id="@+id/new_local" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="horizontal" android:gravity="center_vertical" android:minHeight="64dp"
+                android:paddingLeft="14dp" android:paddingRight="10dp" android:background="?attr/selectableItemBackground"
+                android:clickable="true" android:focusable="true">
+                <FrameLayout android:layout_width="40dp" android:layout_height="40dp"
+                    android:background="@drawable/bg_circle" android:backgroundTint="@color/primary_soft">
+                    <ImageView android:layout_width="22dp" android:layout_height="22dp" android:layout_gravity="center"
+                        android:src="@drawable/ic_add" android:tint="@color/primary" android:importantForAccessibility="no" />
+                </FrameLayout>
+                <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                    android:orientation="vertical" android:layout_marginStart="12dp">
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:text="新建本地库" android:textSize="15sp" android:textStyle="bold" android:textColor="@color/text" />
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:text="在本机创建一个全新的加密密码库" android:textSize="12sp" android:textColor="@color/muted" />
+                </LinearLayout>
+                <ImageView android:layout_width="20dp" android:layout_height="20dp" android:src="@drawable/ic_chevron_right"
+                    android:tint="@color/muted" android:importantForAccessibility="no" />
+            </LinearLayout>
+            <View android:layout_width="match_parent" android:layout_height="1dp"
+                android:layout_marginLeft="66dp" android:background="@drawable/divider" />
+            <LinearLayout android:id="@+id/pull_cloud" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="horizontal" android:gravity="center_vertical" android:minHeight="64dp"
+                android:paddingLeft="14dp" android:paddingRight="10dp" android:background="?attr/selectableItemBackground"
+                android:clickable="true" android:focusable="true">
+                <FrameLayout android:layout_width="40dp" android:layout_height="40dp"
+                    android:background="@drawable/bg_circle" android:backgroundTint="@color/primary_soft">
+                    <ImageView android:layout_width="22dp" android:layout_height="22dp" android:layout_gravity="center"
+                        android:src="@drawable/ic_cloud_down" android:tint="@color/primary" android:importantForAccessibility="no" />
+                </FrameLayout>
+                <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                    android:orientation="vertical" android:layout_marginStart="12dp">
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:text="登录服务器拉取" android:textSize="15sp" android:textStyle="bold" android:textColor="@color/text" />
+                    <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:text="用服务器账号把云端库下载到本机" android:textSize="12sp" android:textColor="@color/muted" />
+                </LinearLayout>
+                <ImageView android:layout_width="20dp" android:layout_height="20dp" android:src="@drawable/ic_chevron_right"
+                    android:tint="@color/muted" android:importantForAccessibility="no" />
+            </LinearLayout>
+        </LinearLayout>
 
-    <Button
-        android:id="@+id/new_local"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:text="新建本地库" />
+        <!-- 本机库列表 -->
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="horizontal" android:gravity="center_vertical"
+            android:layout_marginLeft="16dp" android:layout_marginRight="8dp" android:layout_marginTop="24dp">
+            <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                style="@style/Text.Section" android:text="本机密码库" />
+            <TextView android:id="@+id/vault_count" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:textSize="12sp" android:textColor="@color/muted" android:layout_marginEnd="6dp" />
+            <ImageButton android:id="@+id/refresh" style="@style/Icon.Action" android:layout_width="40dp" android:layout_height="40dp"
+                android:src="@drawable/ic_refresh" android:contentDescription="刷新" />
+        </LinearLayout>
 
-    <Button
-        android:id="@+id/pull_cloud"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:text="登录服务器拉取" />
+        <LinearLayout android:id="@+id/vault_list" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical" android:layout_marginLeft="16dp" android:layout_marginRight="16dp" />
 
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="本机密码库"
-        android:textStyle="bold"
-        android:layout_marginTop="24dp"
-        android:layout_marginBottom="4dp" />
-
-    <ListView
-        android:id="@+id/vault_list"
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1" />
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="horizontal"
-        android:layout_marginTop="8dp">
-        <Button android:id="@+id/refresh" android:layout_width="0dp" android:layout_weight="1"
-            android:layout_height="wrap_content" android:text="刷新" />
-        <Button android:id="@+id/menu_settings" android:layout_width="0dp" android:layout_weight="1"
-            android:layout_height="wrap_content" android:text="设置" />
+        <LinearLayout android:id="@+id/vault_empty" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical" android:background="@drawable/bg_card" android:padding="20dp"
+            android:layout_marginLeft="16dp" android:layout_marginRight="16dp">
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="本机还没有密码库" android:textSize="15sp" android:textStyle="bold" android:textColor="@color/text" />
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content" style="@style/Text.Hint"
+                android:text="新建一个，或登录服务器把云端库拉取到本机。首次使用请先点右上角齿轮填写服务器地址。"
+                android:layout_marginTop="4dp" />
+        </LinearLayout>
     </LinearLayout>
-
-</LinearLayout>
+</ScrollView>

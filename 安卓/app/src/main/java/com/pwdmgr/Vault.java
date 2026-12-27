@@ -120,6 +120,17 @@ public class Vault {
         return records.optJSONObject(id);
     }
 
+    /** 记录的深拷贝（回滚用；记录不存在返回 null）。 */
+    public synchronized JSONObject copyOf(String id) {
+        JSONObject rec = records.optJSONObject(id);
+        if (rec == null) return null;
+        try {
+            return new JSONObject(rec.toString());
+        } catch (JSONException e) {
+            return null;
+        }
+    }
+
     // ---- 增删改 ----
     public synchronized String add(String type, String title, String url, String username,
                       String password, String apikey, String note) throws JSONException {
@@ -161,6 +172,27 @@ public class Vault {
         rec.put("deleted", true);
         rec.put("updated_at", nowTs());
         touch();
+    }
+
+    /** 写盘失败后的内存回滚（审计 A4/A11）。add/update/delete 都是"先改内存再落盘"，
+     *  落盘一旦失败，内存与磁盘就不一致了——此后任何一次成功的保存都会把这次
+     *  "失败"的改动悄悄写进磁盘并推上云端。调用方在改动前用 copyOf(id) 记下旧记录
+     *  （新增时为 null）以及 modifiedAt/dirtySeq，失败后调用本方法恢复。
+     *  prevRec 为 null 表示该记录改动前不存在（新增），直接移除。 */
+    public synchronized void rollback(String id, JSONObject prevRec,
+                                      long prevModified, long prevDirty) {
+        if (prevRec == null) {
+            records.remove(id);
+        } else {
+            try {
+                records.put(id, prevRec);
+            } catch (JSONException e) {
+                // id 来自已有记录，prevRec 为深拷贝，正常不会失败
+                throw new IllegalStateException("回滚记录失败", e);
+            }
+        }
+        this.modifiedAt = prevModified;
+        this.dirtySeq = prevDirty;
     }
 
     /** 修改本地 modified_at。真值以服务器 upload_time 为准；本地用于展示。 */

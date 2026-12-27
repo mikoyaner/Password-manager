@@ -21,10 +21,20 @@ import hashlib
 import hmac
 import os
 import re
+import threading
 
 from argon2.low_level import Type, hash_secret_raw
 
 _SALT_LEN = 16
+
+# 全局 Argon2 并发闸门（审计报告 C3；本轮 S1 把它提到这里供 auth / contacts 共用）。
+# 每次 Argon2 占 64MiB 内存，派生入口一共有三个：auth.derive_verifier（登录/改密）、
+# 这里的 contact_hash（找回时验发件人）、以及找回流程里的临时密码派生（走前者）。
+# 闸门必须只有一把：此前 contact_hash 游离在 auth 的信号量之外，找回邮件一多
+# （或有人对着找回入口刷）就能绕开 C3 的放大 DoS 防护。
+# 定义在本模块是因为它不 import 项目内任何模块——放 auth 里再由这里反向引用会成环
+# （auth → store → contacts → auth）。
+ARGON2_SLOTS = threading.BoundedSemaphore(4)
 # 与 §2.2 verifier、vault 主密钥完全同参数：让"猜联系方式"的成本等于"猜库密码"，
 # 也让三端/跨模块的对拍只需一组向量
 _M, _T, _P, _LEN = 65536, 3, 4, 32
@@ -82,15 +92,16 @@ def contact_hash(salt: bytes, kind: str, value: str) -> bytes:
         raise ValueError(f"unknown kind: {kind}")
     if not v:
         raise ValueError(f"empty normalized contact: {kind}")
-    return hash_secret_raw(
-        secret=f"{kind}:{v}".encode("utf-8"),
-        salt=salt,
-        time_cost=_T,
-        memory_cost=_M,
-        parallelism=_P,
-        hash_len=_LEN,
-        type=Type.ID,
-    )
+    with ARGON2_SLOTS:   # 与 auth.derive_verifier 同一把闸门（审计 S1）
+        return hash_secret_raw(
+            secret=f"{kind}:{v}".encode("utf-8"),
+            salt=salt,
+            time_cost=_T,
+            memory_cost=_M,
+            parallelism=_P,
+            hash_len=_LEN,
+            type=Type.ID,
+        )
 
 
 def contact_uniq(pepper: str, kind: str, value: str) -> str:

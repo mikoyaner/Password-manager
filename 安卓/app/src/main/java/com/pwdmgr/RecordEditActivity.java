@@ -5,12 +5,14 @@ import android.view.View;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.ImageButton;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.Toast;
 
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.appcompat.widget.Toolbar;
 
 import org.json.JSONObject;
 
@@ -29,6 +31,10 @@ public class RecordEditActivity extends AppCompatActivity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         setContentView(R.layout.activity_record_edit);
+        Toolbar toolbar = findViewById(R.id.toolbar);
+        setSupportActionBar(toolbar);
+        if (getSupportActionBar() != null) getSupportActionBar().setDisplayHomeAsUpEnabled(true);
+        toolbar.setNavigationOnClickListener(v -> finish());
         storage = new Storage(this);
 
         typeGroup = findViewById(R.id.type_group);
@@ -45,6 +51,12 @@ public class RecordEditActivity extends AppCompatActivity {
 
         findViewById(R.id.gen_password).setOnClickListener(v -> showGenerator(password));
         findViewById(R.id.gen_apikey).setOnClickListener(v -> showGenerator(apikey));
+        ImageButton eyePw = findViewById(R.id.eye_password);
+        ImageButton eyeKey = findViewById(R.id.eye_apikey);
+        eyePw.setOnClickListener(v -> eyePw.setImageResource(
+                Ui.togglePasswordVisible(password) ? R.drawable.ic_eye_off : R.drawable.ic_eye));
+        eyeKey.setOnClickListener(v -> eyeKey.setImageResource(
+                Ui.togglePasswordVisible(apikey) ? R.drawable.ic_eye_off : R.drawable.ic_eye));
         findViewById(R.id.save).setOnClickListener(v -> save());
         findViewById(R.id.cancel).setOnClickListener(v -> finish());
 
@@ -60,18 +72,18 @@ public class RecordEditActivity extends AppCompatActivity {
         if (editId != null) {
             JSONObject rec = VaultHolder.get().getVault().get(editId);
             if (rec != null) {
-                setTitle("编辑记录");
+                if (getSupportActionBar() != null) getSupportActionBar().setTitle("编辑记录");
                 if ("apikey".equals(rec.optString("type"))) typeApikey.setChecked(true);
                 else typeLogin.setChecked(true);
-                title.setText(rec.optString("title"));
+                title.setText(rec.isNull("title") ? "" : rec.optString("title"));
                 url.setText(rec.isNull("url") ? "" : rec.optString("url"));
                 username.setText(rec.isNull("username") ? "" : rec.optString("username"));
                 password.setText(rec.isNull("password") ? "" : rec.optString("password"));
                 apikey.setText(rec.isNull("apikey") ? "" : rec.optString("apikey"));
                 note.setText(rec.isNull("note") ? "" : rec.optString("note"));
             }
-        } else {
-            setTitle("新增记录");
+        } else if (getSupportActionBar() != null) {
+            getSupportActionBar().setTitle("新增记录");
         }
         updateVisibility();
     }
@@ -130,23 +142,41 @@ public class RecordEditActivity extends AppCompatActivity {
                 return;
             }
             Vault v = VaultHolder.get().getVault();
-            if (isKey) {
-                String key = apikey.getText().toString();
-                String n = note.getText().toString();
-                if (editId == null) v.add("apikey", t, null, null, null, key, n);
-                else v.update(editId, "apikey", t, null, null, null, key, n);
-            } else {
-                String u = emptyToNull(url.getText().toString());
-                String un = emptyToNull(username.getText().toString());
-                String p = password.getText().toString();
-                String n = note.getText().toString();
-                if (editId == null) v.add("login", t, u, un, p, null, n);
-                else v.update(editId, "login", t, u, un, p, null, n);
+            if (v == null) { toast("会话已锁定，请重新解锁后重试保存"); return; }
+            // 改内存 + 落盘 + 失败回滚同在 Vault 锁内（与自动填充/推送的写盘互斥）：
+            // 否则回滚之前自动填充可能已把这条"失败"改动写进磁盘。
+            synchronized (v) {
+                // 审计 A11：先记下改动前的记录与计数，落盘失败时回滚内存——否则
+                // 这条"保存失败"的记录会留在内存里，下一次任何成功的保存都会把它写盘
+                String id = editId;
+                JSONObject prev = editId == null ? null : v.copyOf(editId);
+                long prevModified = v.modifiedAt;
+                long prevDirty = v.dirtySeq;
+                if (isKey) {
+                    String key = apikey.getText().toString();
+                    // 审计 A17：API Key 类型必须有 key（与桌面端一致）——空 key 的记录
+                    // 看起来像"已保存"，实际没有任何秘密，同步后各端都拿到一条废记录
+                    if (key.isEmpty()) { toast("API Key 为必填项"); return; }
+                    String n = note.getText().toString();
+                    if (editId == null) id = v.add("apikey", t, null, null, null, key, n);
+                    else v.update(editId, "apikey", t, null, null, null, key, n);
+                } else {
+                    String u = emptyToNull(url.getText().toString());
+                    String un = emptyToNull(username.getText().toString());
+                    String p = password.getText().toString();
+                    String n = note.getText().toString();
+                    if (editId == null) id = v.add("login", t, u, un, p, null, n);
+                    else v.update(editId, "login", t, u, un, p, null, n);
+                }
+                // 落盘：整库重新序列化 + AES-GCM + 原子写；neverUploaded=true 让
+                // 首页把它标成"未同步"，直到 doPush 成功才清（见 MainActivity.doPush）
+                try {
+                    storage.saveVault(VaultHolder.get().getVid(), v, ks.key, ks.salt, true);
+                } catch (Exception e) {
+                    v.rollback(id, prev, prevModified, prevDirty);
+                    throw e;
+                }
             }
-            // 落盘：整库重新序列化 + AES-GCM + 原子写；neverUploaded=true 让
-            // 首页把它标成"未同步"，直到 doPush 成功才清（见 MainActivity.doPush）
-            storage.saveVault(VaultHolder.get().getVid(), v,
-                    ks.key, ks.salt, true);
             finish();
         } catch (Exception e) {
             toast("保存失败: " + e.getMessage());

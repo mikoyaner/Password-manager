@@ -1,9 +1,54 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <style name="Theme.PwdMgr" parent="Theme.AppCompat.DayNight.DarkActionBar">
-        <item name="colorPrimary">#3F51B5</item>
-        <item name="colorPrimaryDark">#303F9F</item>
-        <item name="colorAccent">#FF4081</item>
+<resources xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- 无系统 ActionBar：各页面自带 Toolbar / 头部，浅深色由 DayNight + values-night 自动切换 -->
+    <style name="Theme.PwdMgr" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/primary</item>
+        <item name="colorPrimaryDark">@color/window</item>
+        <item name="colorAccent">@color/primary</item>
+        <item name="colorError">@color/danger</item>
+        <item name="colorControlNormal">@color/muted</item>
+        <item name="colorControlActivated">@color/primary</item>
+        <item name="colorControlHighlight">@color/primary_soft</item>
+        <item name="android:windowBackground">@color/window</item>
+        <item name="android:statusBarColor">@color/window</item>
+        <item name="android:navigationBarColor">@color/window</item>
+        <item name="android:windowLightStatusBar">@bool/light_status_bar</item>
+        <item name="android:windowLightNavigationBar" tools:targetApi="o_mr1">@bool/light_status_bar</item>
+        <item name="android:textColorPrimary">@color/text</item>
+        <item name="android:textColorSecondary">@color/muted</item>
+        <item name="android:textColorHint">@color/muted</item>
+        <item name="toolbarStyle">@style/Widget.PwdMgr.Toolbar</item>
+        <item name="alertDialogTheme">@style/ThemeOverlay.PwdMgr.Dialog</item>
+        <item name="dialogCornerRadius">20dp</item>
+    </style>
+
+    <style name="Widget.PwdMgr.Toolbar" parent="Widget.AppCompat.Toolbar">
+        <item name="titleTextStyle">@style/Text.PwdMgr.Toolbar.Title</item>
+        <item name="subtitleTextStyle">@style/Text.PwdMgr.Toolbar.Sub</item>
+        <item name="contentInsetStart">0dp</item>
+    </style>
+
+    <style name="Text.PwdMgr.Toolbar.Title" parent="TextAppearance.Widget.AppCompat.Toolbar.Title">
+        <item name="android:textSize">20sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:textColor">@color/text</item>
+    </style>
+
+    <style name="Text.PwdMgr.Toolbar.Sub" parent="TextAppearance.Widget.AppCompat.Toolbar.Subtitle">
+        <item name="android:textSize">12sp</item>
+        <item name="android:textColor">@color/muted</item>
+    </style>
+
+    <!-- 弹窗：按钮主色、圆角（API 28+ 用系统 dialogCornerRadius） -->
+    <style name="ThemeOverlay.PwdMgr.Dialog" parent="ThemeOverlay.AppCompat.Dialog">
+        <item name="colorAccent">@color/primary</item>
+        <item name="colorBackgroundFloating">@color/surface</item>
+        <item name="android:textColorPrimary">@color/text</item>
+        <item name="android:textColorSecondary">@color/muted</item>
+        <item name="android:textColorHint">@color/muted</item>
+        <item name="colorControlNormal">@color/muted</item>
+        <item name="colorControlActivated">@color/primary</item>
     </style>
 
     <style name="Theme.Translucent" parent="Theme.AppCompat.DayNight.Dialog">

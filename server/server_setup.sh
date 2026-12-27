@@ -120,6 +120,9 @@ if [ -f "$SERVER_DIR/admin.env" ]; then
     kv PWMGR_SMTP_PORT
     kv PWMGR_SMTP_USER
     kv PWMGR_SMTP_PASS
+    # 审计 S2：worker 发"投递放弃"告警、以及 _smtp_send 的 From 都要管理员邮箱；
+    # 此前迁移/模板/ensure_kv 三处都漏了它，只有旧式单文件 admin.env 恰好带着
+    kv PWMGR_ADMIN_EMAIL
   } > "$MAIL_ENV"
   rm -f "$SERVER_DIR/admin.env"   # 含敏感授权码，迁移后必须删除
   log "旧 admin.env 已拆分迁移并删除"
@@ -152,23 +155,27 @@ fi
 ensure_kv() { file=$1; shift; for k in "$@"; do grep -q "^$k=" "$file" || echo "$k=" >> "$file"; done; }
 ensure_kv "$API_ENV" PWMGR_ADMIN_EMAIL PWMGR_SMS_HOOK_TOKEN PWMGR_CONTACT_PEPPER PWMGR_ADMIN_SMS_HINT
 ensure_kv "$MAIL_ENV" PWMGR_IMAP_HOST PWMGR_IMAP_USER PWMGR_IMAP_PASS \
-           PWMGR_SMTP_HOST PWMGR_SMTP_PORT PWMGR_SMTP_USER PWMGR_SMTP_PASS \
-           PWMGR_CONTACT_PEPPER
+           PWMGR_SMTP_HOST PWMGR_SMTP_PORT PWMGR_SMTP_USER PWMGR_SMTP_PASS
 grep -qE "^PWMGR_SMS_HOOK_TOKEN=..*" "$API_ENV" || \
   sed -i "s/^PWMGR_SMS_HOOK_TOKEN=.*/PWMGR_SMS_HOOK_TOKEN=$(gen_hex)/" "$API_ENV"
 grep -qE "^PWMGR_CONTACT_PEPPER=..*" "$API_ENV" || \
   sed -i "s/^PWMGR_CONTACT_PEPPER=.*/PWMGR_CONTACT_PEPPER=$(gen_hex)/" "$API_ENV"
-# 审计报告 N2/S3：worker 与 API 必须持同一 pepper（sender_h 与 uniq 才同源）——
-# 以 api.env 的权威值覆盖 mail.env 中的空值。注意必须在上面"api.env 空值则生成"
-# 之后执行（审计 Q4）：否则老机器首次升级时 api.env 里 pepper 还是空行，
-# 读不到值、mail.env 同步不上，worker 要等第二次跑脚本才拿到 pepper。
-# 用"删行+追加"而不是 sed 替换：值里含 & | \ 时 sed 会截断（审计 Q4）。
-_pepper=$(grep -E "^PWMGR_CONTACT_PEPPER=..*" "$API_ENV" | tail -1 | cut -d= -f2-)
-if [ -n "$_pepper" ]; then
-  grep -vE "^PWMGR_CONTACT_PEPPER=" "$MAIL_ENV" > "$MAIL_ENV.tmp" \
-    && mv "$MAIL_ENV.tmp" "$MAIL_ENV"
-  echo "PWMGR_CONTACT_PEPPER=$_pepper" >> "$MAIL_ENV"
-fi
+# 审计报告 N2/S3 + 本轮 S2：worker 与 API 必须持同一 pepper（sender_h 与 uniq 才
+# 同源）；worker 的告警收件人/发件人 PWMGR_ADMIN_EMAIL 同样以 api.env 的权威值为准
+# （mail.env 自己不填这一键，模板里就没有）。两把键都由下面的循环"删行+追加"从
+# api.env 同步进 mail.env（api.env 有值且与 mail.env 不同才同步）。
+# 注意必须在上面"api.env 空值则生成"之后执行（审计 Q4）：否则老机器首次升级时
+# api.env 里 pepper 还是空行，读不到值、mail.env 同步不上，worker 要等第二次跑
+# 脚本才拿到 pepper。用"删行+追加"而不是 sed 替换：值里含 & | \ 时 sed 会截断（审计 Q4）。
+for _key in PWMGR_CONTACT_PEPPER PWMGR_ADMIN_EMAIL; do
+  _val=$(grep -E "^${_key}=..*" "$API_ENV" | tail -1 | cut -d= -f2-)
+  _cur=$(grep -E "^${_key}=" "$MAIL_ENV" | tail -1 | cut -d= -f2-)
+  if [ -n "$_val" ] && [ "$_val" != "$_cur" ]; then
+    grep -vE "^${_key}=" "$MAIL_ENV" > "$MAIL_ENV.tmp" \
+      && mv "$MAIL_ENV.tmp" "$MAIL_ENV"
+    echo "${_key}=$_val" >> "$MAIL_ENV"
+  fi
+done
 chown root:pwmanager "$API_ENV"; chmod 640 "$API_ENV"
 chown root:root "$MAIL_ENV"; chmod 600 "$MAIL_ENV"
 

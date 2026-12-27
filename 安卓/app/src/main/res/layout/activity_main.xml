@@ -1,81 +1,61 @@
 <?xml version="1.0" encoding="utf-8"?>
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-    android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:orientation="vertical"
-    android:padding="12dp">
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical"
+    android:background="@color/window">
 
-    <EditText
-        android:id="@+id/search"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:hint="搜索标题/网址/用户名/备注…"
-        android:inputType="text"
-        android:imeOptions="actionSearch" />
+    <androidx.appcompat.widget.Toolbar android:id="@+id/toolbar"
+        android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="60dp"
+        android:background="@color/window" android:paddingLeft="16dp" android:paddingRight="6dp"
+        app:contentInsetStart="0dp" app:contentInsetEnd="0dp">
+        <ImageButton android:id="@+id/sync" style="@style/Icon.Action" android:layout_width="44dp" android:layout_height="44dp"
+            android:src="@drawable/ic_sync" android:tint="@color/primary" android:contentDescription="同步" />
+    </androidx.appcompat.widget.Toolbar>
 
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="horizontal">
-        <Button android:id="@+id/add" android:layout_width="0dp" android:layout_weight="1"
-            android:layout_height="wrap_content" android:text="新增" />
-        <Button android:id="@+id/sync" android:layout_width="0dp" android:layout_weight="1"
-            android:layout_height="wrap_content" android:text="同步" />
-        <Button android:id="@+id/exportCsv" android:layout_width="0dp" android:layout_weight="1"
-            android:layout_height="wrap_content" android:text="导出" />
-        <Button android:id="@+id/switchVault" android:layout_width="0dp" android:layout_weight="1"
-            android:layout_height="wrap_content" android:text="切换库" />
-    </LinearLayout>
+    <FrameLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
 
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1"
-        android:orientation="horizontal">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical">
 
-        <ListView
-            android:id="@+id/list"
-            android:layout_width="0dp"
-            android:layout_weight="1"
-            android:layout_height="match_parent" />
+            <EditText android:id="@+id/search" style="@style/EditText.Box"
+                android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginLeft="16dp"
+                android:layout_marginRight="16dp" android:layout_marginTop="4dp" android:hint="搜索标题 / 网址 / 用户名"
+                android:inputType="text" android:imeOptions="actionSearch" android:singleLine="true"
+                android:drawableStart="@drawable/ic_search" android:drawablePadding="8dp" android:drawableTint="@color/muted"
+                android:drawableLeft="@drawable/ic_search" />
 
-        <ScrollView
-            android:layout_width="0dp"
-            android:layout_weight="1.3"
-            android:layout_height="match_parent"
-            android:layout_marginStart="8dp">
-            <TextView
-                android:id="@+id/detail"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:textIsSelectable="true"
-                android:textSize="15sp"
-                android:padding="8dp" />
-        </ScrollView>
-    </LinearLayout>
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal"
+                android:gravity="center_vertical" android:layout_marginLeft="16dp" android:layout_marginRight="16dp"
+                android:layout_marginTop="12dp">
+                <TextView android:id="@+id/chip_sync" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:text="未同步" android:background="@drawable/bg_badge_warn" android:textColor="@color/warn"
+                    android:textSize="12sp" android:textStyle="bold" android:paddingLeft="8dp" android:paddingRight="8dp"
+                    android:paddingTop="3dp" android:paddingBottom="3dp" />
+                <TextView android:id="@+id/chip_count" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:textSize="12sp" android:textColor="@color/muted" android:layout_marginStart="10dp" />
+            </LinearLayout>
 
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:orientation="horizontal">
-        <Button android:id="@+id/edit" android:layout_width="0dp" android:layout_weight="1"
-            android:layout_height="wrap_content" android:text="编辑" />
-        <Button android:id="@+id/delete" android:layout_width="0dp" android:layout_weight="1"
-            android:layout_height="wrap_content" android:text="删除" />
-        <Button android:id="@+id/copy_user" android:layout_width="0dp" android:layout_weight="1"
-            android:layout_height="wrap_content" android:text="复制用户名" />
-        <Button android:id="@+id/copy_pass" android:layout_width="0dp" android:layout_weight="1"
-            android:layout_height="wrap_content" android:text="复制密码" />
-        <Button android:id="@+id/copy_key" android:layout_width="0dp" android:layout_weight="1"
-            android:layout_height="wrap_content" android:text="复制Key" />
-    </LinearLayout>
+            <TextView android:id="@+id/status" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:textSize="12sp" android:textColor="@color/muted" android:maxLines="2" android:ellipsize="end"
+                android:layout_marginLeft="16dp" android:layout_marginRight="16dp" android:layout_marginTop="6dp"
+                android:visibility="gone" />
 
-    <TextView
-        android:id="@+id/status"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:text="就绪"
-        android:textSize="12sp"
-        android:paddingTop="6dp" />
+            <FrameLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
+                <ListView android:id="@+id/list" android:layout_width="match_parent" android:layout_height="match_parent"
+                    android:divider="@null" android:dividerHeight="0dp" android:clipToPadding="false" android:paddingBottom="92dp"
+                    android:scrollbarStyle="outsideOverlay" android:visibility="visible" />
+                <LinearLayout android:id="@+id/empty" android:layout_width="match_parent" android:layout_height="match_parent"
+                    android:orientation="vertical" android:gravity="center" android:padding="32dp" android:visibility="gone">
+                    <ImageView android:layout_width="56dp" android:layout_height="56dp" android:src="@drawable/ic_search"
+                        android:tint="@color/disabled" android:importantForAccessibility="no" />
+                    <TextView android:id="@+id/empty_text" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:textSize="14sp" android:textColor="@color/muted" android:gravity="center" android:layout_marginTop="12dp" />
+                </LinearLayout>
+            </FrameLayout>
+        </LinearLayout>
 
+        <androidx.appcompat.widget.AppCompatImageButton android:id="@+id/add" android:layout_width="56dp" android:layout_height="56dp"
+            android:layout_gravity="bottom|end" android:layout_margin="20dp" android:background="@drawable/bg_fab"
+            app:srcCompat="@drawable/ic_add" app:tint="@color/on_primary" android:elevation="6dp"
+            android:contentDescription="新增记录" />
+    </FrameLayout>
 </LinearLayout>

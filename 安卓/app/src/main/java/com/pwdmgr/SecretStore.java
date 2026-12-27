@@ -39,8 +39,14 @@ public final class SecretStore {
 
     public static String loadServicePwd(Context ctx, String user) {
         if (user == null || user.isEmpty()) return null;
-        SharedPreferences p = prefs(ctx);
-        return p == null ? null : p.getString(user, null);
+        try {
+            // 审计 A12：EncryptedSharedPreferences 在密钥轮换/损坏时 getInt 会抛，
+            // 以前这里没有 try，首页"登录服务器"弹窗直接崩。
+            SharedPreferences p = prefs(ctx);
+            return p == null ? null : p.getString(user, null);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     public static void deleteServicePwd(Context ctx, String user) {

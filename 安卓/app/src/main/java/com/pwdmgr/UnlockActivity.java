@@ -2,8 +2,10 @@ package com.pwdmgr;
 
 import android.content.Intent;
 import android.os.Bundle;
+import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageButton;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -14,14 +16,16 @@ import org.json.JSONObject;
 /** 解锁已有本地库（vid）。只输入密码库密码，绝不上传、不落盘。
  *
  * 流程：Intent 取 vid → 校验库存在（不存在直接退回首页，不给"半个界面"）→
- * 用 meta 的 label 拼提示语 → submit() 派生并解密 → 成功则登记会话
- * （VaultHolder.unlock 内部存 key/salt 副本）+ 记 lastVid + 跳首页。
+ * 用 meta 的 label 拼提示语 → submit() 后台派生并解密 → 成功则登记会话
+ * （VaultHolder.unlock 内部存 key/salt 副本）+ 记 lastVid + 进主界面。
  */
 public class UnlockActivity extends AppCompatActivity {
 
     private Storage storage;
     private String vid;
     private EditText pw;
+    private Button ok;
+    private boolean busy;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -40,11 +44,20 @@ public class UnlockActivity extends AppCompatActivity {
         JSONObject meta = storage.loadMeta(vid);
         TextView hint = findViewById(R.id.hint);
         String label = meta.isNull("label") ? "" : meta.optString("label", "");
-        hint.setText("库 #" + vid + (label.isEmpty() ? "" : " · " + label) + " — 请输入密码库密码解锁。");
+        hint.setText("库 #" + vid + (label.isEmpty() ? "" : " · " + label) + "\n请输入密码库密码解锁。");
 
+        ImageButton back = findViewById(R.id.back);
+        back.setOnClickListener(v -> finish());
         pw = findViewById(R.id.pw);
-        Button ok = findViewById(R.id.ok);
+        ok = findViewById(R.id.ok);
         ok.setOnClickListener(v -> submit());
+        ImageButton eye = findViewById(R.id.eye);
+        eye.setOnClickListener(v -> eye.setImageResource(
+                Ui.togglePasswordVisible(pw) ? R.drawable.ic_eye_off : R.drawable.ic_eye));
+        pw.setOnEditorActionListener((v, actionId, e) -> {
+            if (actionId == EditorInfo.IME_ACTION_DONE) { submit(); return true; }
+            return false;
+        });
     }
 
     /** 提交解锁。
@@ -56,10 +69,16 @@ public class UnlockActivity extends AppCompatActivity {
      *  autofill_unlock：系统自动填充要求认证时，finishAffinity() 连同首页一起
      *  关闭，好让系统在会话就绪后重新发起填充请求（否则原请求早已超时）。 */
     private void submit() {
+        if (busy) return;
         String p = pw.getText().toString();
-        try {
-            Storage.OpenedVault opened = storage.loadVaultEx(vid, p);
-            VaultHolder.get().unlock(vid, opened.vault, p, opened.key, opened.salt);
+        if (p.isEmpty()) { toast("请输入密码库密码"); return; }
+        busy = true;
+        ok.setEnabled(false);
+        final String fP = p;
+        // 审计 A7：Argon2id 派生 + 解密放到后台线程，期间显示进度弹窗
+        Ui.runHeavy(this, "正在解锁…", () -> storage.loadVaultEx(vid, fP), opened -> {
+            busy = false;
+            VaultHolder.get().unlock(vid, opened.vault, fP, opened.key, opened.salt);
             storage.setLastVid(vid);
             startActivity(new Intent(this, MainActivity.class));
             if (getIntent().getBooleanExtra("autofill_unlock", false)) {
@@ -68,11 +87,12 @@ public class UnlockActivity extends AppCompatActivity {
             } else {
                 finish();
             }
-        } catch (Crypto.UnlockException e) {
-            toast("密码库密码错误或数据损坏");
-        } catch (Exception e) {
-            toast("打开失败: " + e.getMessage());
-        }
+        }, e -> {
+            busy = false;
+            ok.setEnabled(true);
+            if (e instanceof Crypto.UnlockException) toast("密码库密码错误或数据损坏");
+            else toast("打开失败: " + e.getMessage());
+        });
     }
 
     private void toast(String m) { Toast.makeText(this, m, Toast.LENGTH_SHORT).show(); }

@@ -113,6 +113,17 @@ def run():
     vs = c.get("/vaults", headers=a).json()["vaults"]
     assert len(vs) == 5, vs
     assert vs[0]["label"] == "v6" and vs[-1]["label"] == "v2", vs
+    # 审计 S3：pwd_time / label 越界在请求模型层拦成 422。
+    # 此前 pwd_time 无上界：超过 2**63 的值会在 SQLite 驱动层抛 OverflowError → 500
+    assert c.put("/vault", headers=a, json={"pwd_time": 10 ** 20, "label": "x",
+                                            "ciphertext": _vault(1)}).status_code == 422
+    assert c.put("/vault", headers=a, json={"pwd_time": -1, "label": "x",
+                                            "ciphertext": _vault(1)}).status_code == 422
+    assert c.put("/vault", headers=a, json={"pwd_time": 5, "label": "L" * 129,
+                                            "ciphertext": _vault(1)}).status_code == 422
+    assert _reg(c, "bounduser", "password123", pwd_time=10 ** 20,
+                ciphertext=_vault(1)).status_code == 422
+    assert [v for v in c.get("/vaults", headers=a).json()["vaults"]] == vs, "越界请求不得落库"
 
     # 7. 属主隔离：bob 拿不到 dave 的 vid
     bob = _auth("carol", "password123")
@@ -141,6 +152,39 @@ def run():
     r = c.get("/vaults", headers={**_auth("alice", "wrong-password"),
                                   "X-Forwarded-For": "10.9.9.99"})
     assert r.status_code == 429, r.text
+
+    # 10b. 审计 S5：失败计数两层。此前"任意一次成功登录清空该 IP 全部计数"——
+    #      对目标账号猜 4 次 → 用自家账号登一次清零 → 再猜 4 次，锁定形同虚设。
+    auth._attempts.clear()
+    auth._pwd_cache.clear()     # 清掉前面用例留下的 60s 验证缓存，强制走 Argon2 路径
+    for i in range(4):
+        assert c.get("/vaults", headers=_auth("alice", "wrong-password")).status_code == 401
+    assert c.get("/vaults", headers=_auth("carol", "password123")).status_code == 200, \
+        "别的账号不应被牵连"
+    assert c.get("/vaults", headers=_auth("alice", "wrong-password")).status_code == 401
+    assert c.get("/vaults", headers=_auth("alice", "wrong-password")).status_code == 429, \
+        "用别的账号成功登录不得清掉目标账号的失败计数（旧行为：这里仍是 401）"
+    assert c.get("/vaults", headers=_auth("alice", "password123")).status_code == 429, \
+        "锁定期间即使密码正确也必须 429（与原 IP 锁定语义一致）"
+    r = c.get("/vaults", headers=_auth("carol", "password123"))
+    assert r.status_code == 200, (r.status_code, r.text, dict(auth._attempts))
+    # 成功登录只清"自己账号名下"的计数：4 次失败后登录成功 → 计数应从头开始
+    auth._attempts.clear()
+    for i in range(4):
+        assert c.get("/vaults", headers=_auth("alice", "wrong-password")).status_code == 401
+    assert c.get("/vaults", headers=_auth("alice", "password123")).status_code == 200
+    assert c.get("/vaults", headers=_auth("alice", "wrong-password")).status_code == 401, \
+        "成功登录后自己账号的失败计数应清零"
+    # IP 键（用户不存在/格式错误）：每次失败都跑一次防枚举的 Argon2，必须按 IP 封顶，
+    # 且不因成功登录而清零——否则"探 4 个用户名 + 自家账号登一次"可无限循环
+    auth._attempts.clear()
+    for i in range(4):
+        assert c.get("/vaults", headers=_auth(f"ghost{i}", "password123")).status_code == 401
+    assert c.get("/vaults", headers=_auth("carol", "password123")).status_code == 200
+    assert c.get("/vaults", headers=_auth("ghost8", "password123")).status_code == 401
+    assert c.get("/vaults", headers=_auth("ghost9", "password123")).status_code == 429, \
+        "用户不存在类失败按 IP 封顶，且不因成功登录清零（旧行为：这里仍是 401）"
+    auth._attempts.clear()
 
     # 11. 忘记密码 v2.8：联系方式哈希存储 + 两步确认 + 随机临时密码
     auth._attempts.clear()
@@ -217,9 +261,16 @@ def run():
     assert c.get("/vaults", headers=_auth("erin", temp3)).status_code == 200
 
     # 管理员手动兜底：mismatch 拒绝 / 正确发件人 → 随机临时密码
+    # 审计 S7：手动重置成功后，此前签发给该用户的确认码必须一并作废
+    assert c.post("/change_service_pwd", headers=_auth("erin", temp3),
+                  json={"new_pwd": "ChangedPwd-10"}).status_code == 200   # 清 24h 标记 → 走确认码路径
+    rt, pt = forgot_mod.begin_reset("erin", "email", "erin@example.com")
+    assert rt == "ok" and pt["action"] == "deliver_token", (rt, pt)
     assert forgot_mod.manual_reset("erin", "attacker@evil.com")[0] == "mismatch"
     res7, temp7 = forgot_mod.manual_reset("erin", "erin@example.com")
     assert res7 == "ok" and len(temp7) == 12
+    assert forgot_mod.confirm_by_token(pt["token"], "erin@example.com")[0] == "invalid_token", \
+        "手动重置后旧确认码必须作废"
     assert c.get("/vaults", headers=_auth("erin", temp7)).status_code == 200
 
     # /contact：未配置时返回空串
@@ -385,6 +436,13 @@ def run():
     # 前面用例耗尽了 erin 的重发配额：清空重发计数，保证 T1-T3 走"投递失败→重试"
     _resend_state = os.path.join(os.path.dirname(os.environ["PWMGR_DB"]),
                                  "forgot_resend.state")
+    # 审计 S6：重发限流状态文件损坏 → 记日志按空继续（用户不被永久挡在门外），
+    # 且随后写回的必须是合法 JSON（此前读失败静默当空 + 非原子写，损坏不可见）
+    with open(_resend_state, "w", encoding="utf-8") as f:
+        f.write('{"erin": [1')
+    assert forgot_mod._resend_allowed("s6probe") is True, "状态损坏不得把用户挡在门外"
+    with open(_resend_state, encoding="utf-8") as f:
+        assert isinstance(json.load(f), dict), "重发状态必须写回合法 JSON"
     if os.path.exists(_resend_state):
         os.remove(_resend_state)
 
@@ -410,11 +468,51 @@ def run():
     assert st["retries"] == {}, "放弃后重试计数必须清除"
     assert "DELIVER_GIVEUP" in _audit_text(), "25 轮失败后必须放弃并审计"
     assert 1 not in fake_imaps[-1].seen, "放弃的邮件保持未读"
+    assert "admin NOT alerted" in _audit_text(), \
+        "SMTP 故障、告警发不出去时，审计不得谎称 admin alerted（审计 S2）"
 
     # 放弃后再跑一轮：去重状态生效，不再重复处理（无新告警）
     n_giveup = _audit_text().count("DELIVER_GIVEUP")
     mw.main()
     assert _audit_text().count("DELIVER_GIVEUP") == n_giveup, "放弃后不得重复处理"
+
+    # 审计 S2（本轮）：按 server_setup.sh 生成的 mail.env 没有 PWMGR_ADMIN_EMAIL——
+    # 旧代码在放弃分支 os.environ["PWMGR_ADMIN_EMAIL"] 直接 KeyError 崩溃（systemd
+    # 每 60 秒重启、永远存不下去重状态）。现在回退到 SMTP_USER，且告警能发出时
+    # 审计写 admin alerted。
+    os.environ.pop("PWMGR_ADMIN_EMAIL", None)
+
+    class _Countdown:
+        """前 n 次判真（SMTP 故障），之后判假：让"投递失败但告警成功"可测。"""
+
+        def __init__(self, n):
+            self.n = n
+
+        def __bool__(self):
+            if self.n > 0:
+                self.n -= 1
+                return True
+            return False
+
+    m3 = _EM2()          # 内容与 T1 相同，靠额外的头保证字节不同（worker 用 sha1(raw) 去重）
+    m3["From"] = "erin@example.com"
+    m3["To"] = "admin@test"
+    m3["Subject"] = "01erin"
+    m3["Date"] = _fmtdate(localtime=True)
+    m3["X-Test-Case"] = "s2-admin-email"
+    m3.set_content("erin")
+    mail_box.append(m3.as_bytes())
+    _FakeSMTP.fail = True
+    for _ in range(mw._RETRY_GIVEUP_ROUNDS - 1):
+        mw.main()
+    _FakeSMTP.fail = _Countdown(2)      # 最后一轮：2 次投递失败，随后告警发送成功
+    _FakeSMTP.sent.clear()
+    assert mw.main() == 0, "缺 PWMGR_ADMIN_EMAIL 时放弃分支不得崩溃"
+    assert len(_FakeSMTP.sent) == 1 and _FakeSMTP.sent[0]["To"] == "admin@test", \
+        "告警必须回退发给 PWMGR_SMTP_USER"
+    assert _audit_text().splitlines()[-1].endswith("admin alerted"), _audit_text().splitlines()[-1]
+    os.environ["PWMGR_ADMIN_EMAIL"] = "admin@test"
+    _FakeSMTP.fail = False
 
     # T4：两步全链路（新用户 mailuser，无 24h 重置历史 → 走确认码路径）
     _FakeSMTP.fail = False
@@ -441,6 +539,31 @@ def run():
     r = c.get("/vaults", headers=_auth("mailuser", temp_pwd))
     assert r.status_code == 200, "临时密码必须可登录"
     assert "RESET_DELIVERED" in _audit_text(), "全链路成功必须审计"
+
+    # T5（审计 S8）：状态文件写不进去（磁盘满/目录只读）不得让 worker 崩溃——
+    # 此前三处 _save_state 都没有 try，OSError 穿过只负责 logout 的 finally 直接
+    # 让进程异常退出，本轮已标 \Seen 的邮件的去重记录随之丢失。
+    _orig_wja = forgot_mod.write_json_atomic
+
+    def _disk_full(path, obj):
+        raise OSError(28, "No space left on device")
+
+    forgot_mod.write_json_atomic = _disk_full
+    try:
+        m5 = _fresh_mail("erin@example.com", "erin")
+        m5 = _EM2()
+        m5["From"] = "erin@example.com"
+        m5["To"] = "admin@test"
+        m5["Subject"] = "01erin"
+        m5["Date"] = _fmtdate(localtime=True)
+        m5["X-Test-Case"] = "s8-disk-full"
+        m5.set_content("erin")
+        mail_box.append(m5.as_bytes())
+        _FakeSMTP.sent.clear()
+        assert mw.main() == 0, "状态存盘失败不得让 worker 以异常退出"
+        assert len(_FakeSMTP.sent) == 1, "存盘失败不应影响本轮邮件本身的处理"
+    finally:
+        forgot_mod.write_json_atomic = _orig_wja
 
     _imaplib.IMAP4_SSL = real_imap
     _smtplib.SMTP_SSL = real_smtp
@@ -482,6 +605,27 @@ def run():
     os.environ["PWMGR_CONTACT_PEPPER"] = "test-pepper"
     _mg._set_contact("withpepper1", "rebind2@example.com")
     assert _uniq_of("withpepper1") is not None, "pepper 就绪后 set_contact 必须写真实 HMAC"
+
+    # 18. 审计 S1：登录/改密（auth）与找回联系方式（contacts）共用同一把 Argon2 闸门
+    import contacts as _contacts
+    assert auth._ARGON2_SLOTS is _contacts.ARGON2_SLOTS
+
+    # 19. 审计 S4：注册内部异常只写日志，响应不得带驱动/路径等异常文本
+    auth._attempts.clear()
+    _real_create = store.create_user_and_vault
+
+    def _boom(**kw):
+        raise RuntimeError("db-explode /secret/path")
+
+    store.create_user_and_vault = _boom
+    try:
+        r = _reg(c, "s4probe", "password123", email="s4probe@example.com")
+        assert r.status_code == 500, (r.status_code, r.text)
+        assert r.json() == {"detail": {"error": "db_error"}}, r.text
+        assert "db-explode" not in r.text and "secret" not in r.text
+    finally:
+        store.create_user_and_vault = _real_create
+    auth._attempts.clear()
 
     print("server v2.8 e2e: all ok")
 
