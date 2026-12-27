@@ -71,6 +71,24 @@ _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 _PHONE_RE = re.compile(r"^[0-9+\-() ]{6,20}$")
 
 
+def valid_username(u: str) -> bool:
+    """用户名是否合法——三条规则与服务器 main.py._validate_username 逐一对齐。
+
+    规则：① 正则 3~20 位、首尾必须是字母数字、中段可含 . _ -；
+          ② 禁止出现 ".."（防目录式写法与路径混淆）；③ 禁止全数字。
+    为什么单独抽出来：此前客户端只查 ①③，漏了 ②，用户输入 a..b 时界面放行、
+    服务器回 400 invalid_username，表现成"莫名其妙注册失败"。校验规则要么
+    两端同源，要么就必须由服务器单点决定——这里选择"客户端提前拦同样的三条"。
+    """
+    if not _USERNAME_RE.match(u):
+        return False
+    if ".." in u:
+        return False
+    if u.isdigit():
+        return False
+    return True
+
+
 def today_label(kind: str) -> str:
     return f"{kind} {time.strftime('%Y-%m-%d')}"
 
@@ -757,9 +775,9 @@ class SyncDialog(QDialog):
 
     def _on_to_register(self):
         u = self.username.text().strip()
-        if u and (not _USERNAME_RE.match(u) or u.isdigit()):
+        if u and not valid_username(u):
             self.auth_status.setText(
-                "账号不合法：需 3-20 位字母数字 . _ -，首尾字母数字，且不能全是数字。")
+                "账号不合法：需 3-20 位字母数字 . _ -，首尾字母数字，不能全是数字，且不得含连续点号。")
             return
         self.reg_user.setText(u)
         self.stack.setCurrentIndex(1)
@@ -770,9 +788,9 @@ class SyncDialog(QDialog):
         p2 = self.reg_pwd2.text()
         phone = self.reg_phone.text().strip()
         email = self.reg_email.text().strip()
-        if not _USERNAME_RE.match(u) or u.isdigit():
+        if not valid_username(u):
             QMessageBox.warning(self, "账号不合法",
-                                "需 3-20 位字母数字 . _ -，首尾字母数字，且不能全是数字。"); return
+                                "需 3-20 位字母数字 . _ -，首尾字母数字，不能全是数字，且不得含连续点号。"); return
         if len(p) < 8:
             QMessageBox.warning(self, "太弱", "账号密码至少 8 位。"); return
         if p != p2:
@@ -1183,10 +1201,8 @@ class MainWindow(QMainWindow):
                 "record_count": len(v.active_records()),
                 "created_at": sync.now_ms(),
             })
-            if self.cfg.get("remember_service_pwd"):
-                keyring_store.save_service_pwd(u, sp)
-            else:
-                keyring_store.delete_service_pwd(u)
+            # 凭据只在"这次同步真的成功"之后才写库：失败路径留在上面 return 掉了
+            self._store_or_warn(u, sp, bool(self.cfg.get("remember_service_pwd")))
             storage.log_sync(vid, f"登录拉取 ok @{u} 云端#{pick.selected_vid}")
             return self._unlock(vid, storage.load_meta(vid), preset_pwd=vp)
 
@@ -1437,14 +1453,25 @@ class MainWindow(QMainWindow):
             self._set_status("同步失败")
             QMessageBox.critical(self, "同步失败", str(e))
 
+    def _store_or_warn(self, username: str, service_pwd: str, remember: bool) -> None:
+        """记住/清除"用户密码"到系统凭据库，失败必须让用户看见。
+
+        实现方式：remember=True 走 keyring.set_password（Windows 凭据管理器，
+        按 (SERVICE=PwdMgr, username) 存），False 走 delete_password。
+        关键点：keyring 层任何异常都被 keyring_store 吞成 False/None（它不能
+        决定 UI 行为），而"记住密码"静默失效会让用户下次登录才发现，所以这里
+        是唯一检查返回值的地方——只提示，绝不把密码本身写进状态栏或日志。
+        """
+        if not remember:
+            keyring_store.delete_service_pwd(username)
+            return
+        if not keyring_store.save_service_pwd(username, service_pwd):
+            self._set_status("注意：用户密码未能写入系统凭据库，下次需手动输入")
+
     def _remember_service_pwd(self, r: dict):
         """同步/注册成功后才落盘凭据与开关：登录失败不会把输错的密码记进凭据库。"""
-        if r["remember"]:
-            keyring_store.save_service_pwd(r["username"], r["service_pwd"])
-            self.cfg["remember_service_pwd"] = True
-        else:
-            keyring_store.delete_service_pwd(r["username"])
-            self.cfg["remember_service_pwd"] = False
+        self._store_or_warn(r["username"], r["service_pwd"], bool(r["remember"]))
+        self.cfg["remember_service_pwd"] = bool(r["remember"])
         storage.save_config(self.cfg)
 
     def _do_register(self, client: sync.SyncClient, r: dict):
@@ -1635,10 +1662,10 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "失败", "旧用户密码错误。"); return
         except sync.SyncError as e:
             QMessageBox.critical(self, "失败", str(e)); return
-        if self.cfg.get("remember_service_pwd"):
-            keyring_store.save_service_pwd(r["username"], r["new"])
-        else:
-            keyring_store.delete_service_pwd(r["username"])
+        # 服务器已改成功才动本地凭据：否则凭据库里留的是旧密码，下次自动填充
+        # 会拿旧密码去登录，报错还看不出原因
+        self._store_or_warn(r["username"], r["new"],
+                            bool(self.cfg.get("remember_service_pwd")))
         storage.log_sync(self.vid, "改用户密码")
         QMessageBox.information(self, "完成", "用户密码已修改。")
 

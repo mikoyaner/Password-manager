@@ -45,6 +45,19 @@ public class VaultHolder {
     private volatile String currentVid;
     private final Object lock = new Object();   // 复合操作互斥
 
+    /** 改库密码（rekey）进行中标志（审计 R1+新3 残留）：
+     *  rekey 的"写盘 → 换凭据 → 提交内存"必须在 UI 线程一气呵成，但自动填充
+     *  落库跑在自己的 executor 线程上——它可能先取到【旧】key/salt，却在 rekey
+     *  写盘【之后】才落盘，把新密文覆盖成旧密钥加密的文件（磁盘=旧密码、会话=新
+     *  密码，下次新密码解不开）。跨线程无法用 UI 消息串行化，故显式设门禁：
+     *  rekey 期间任何非 UI 线程的落库一律拒绝，由调用方提示用户重试。
+     *  volatile：后台 executor 线程必须立刻看到 UI 线程的置位。 */
+    private static volatile boolean rekeying = false;
+
+    public static void setRekeying(boolean v) { rekeying = v; }
+
+    public static boolean isRekeying() { return rekeying; }
+
     public boolean isUnlocked() {
         String vid = currentVid;
         return vid != null && sessions.containsKey(vid);
@@ -54,9 +67,14 @@ public class VaultHolder {
         return vid != null && sessions.containsKey(vid);
     }
 
+    /** 解锁并登记会话：vid → (库对象, 密码, key, salt)，同时把 vid 设为"当前库"。
+     *  key/salt 一律【存副本】（审计 R1 附带修正）：调用方手里那份 opened.key
+     *  与本会话不再指向同一数组，drop/clearAll 的清零就不可能打到仍在使用的引用上。
+     *  LockService.start 只为拿"划走最近任务"的 onTaskRemoved 回调——Activity 没有
+     *  这个回调，必须借 Service。 */
     public void unlock(String vid, Vault v, String pw, byte[] key, byte[] salt) {
         synchronized (lock) {
-            sessions.put(vid, new Session(v, pw, key, salt));
+            sessions.put(vid, new Session(v, pw, copy(key), copy(salt)));
             currentVid = vid;
         }
         LockService.start(appCtx);   // 让 Service 在"划走最近任务"时收到 onTaskRemoved
@@ -164,6 +182,11 @@ public class VaultHolder {
         if (a != null) java.util.Arrays.fill(a, (byte) 0);
     }
 
+    /** 存入会话前复制：null 透传，其余返回独立副本（配合 wipe 保证"只清自己的"）。 */
+    private static byte[] copy(byte[] a) {
+        return a == null ? null : a.clone();
+    }
+
     public void setPassword(String pw) {
         synchronized (lock) {
             String vid = currentVid;
@@ -172,28 +195,34 @@ public class VaultHolder {
         }
     }
 
-    /** 改密码库密码后，同时替换 key/salt（下一次保存沿用新 key）。 */
+    /** 改密码库密码后替换 key/salt（下一次保存沿用新 key）。
+     *  同样只存副本——旧数组的引用交给本方法调用方，本会话此后清零互不影响。 */
     public void setCredentials(String pw, byte[] key, byte[] salt) {
         synchronized (lock) {
             String vid = currentVid;
             Session s = vid == null ? null : sessions.get(vid);
             if (s != null) {
                 s.password = pw;
-                s.key = key;
-                s.salt = salt;
+                byte[] oldKey = s.key, oldSalt = s.salt;
+                s.key = copy(key);
+                s.salt = copy(salt);
+                wipe(oldKey); wipe(oldSalt);   // 被替换掉的旧密钥即刻消失
             }
         }
     }
 
-    /** 覆盖某库内容（拉取）后同步会话对象；不改变"当前库"指针。 */
+    /** 覆盖某库内容（拉取）后同步会话对象；不改变"当前库"指针。
+     *  同 setCredentials：换进来的新 key/salt 存副本，被换掉的旧的清零。 */
     public void updateSession(String vid, Vault v, String pw, byte[] key, byte[] salt) {
         synchronized (lock) {
             Session s = sessions.get(vid);
             if (s != null) {
                 s.vault = v;
                 s.password = pw;
-                s.key = key;
-                s.salt = salt;
+                byte[] oldKey = s.key, oldSalt = s.salt;
+                s.key = copy(key);
+                s.salt = copy(salt);
+                wipe(oldKey); wipe(oldSalt);
             }
         }
     }

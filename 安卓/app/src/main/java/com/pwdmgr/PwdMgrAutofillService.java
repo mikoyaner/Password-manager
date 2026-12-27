@@ -133,6 +133,14 @@ public class PwdMgrAutofillService extends AutofillService {
         final String fPass = pass;
         saveExecutor.execute(() -> {
             try {
+                // 审计新3 残留：本 lambda 跑在 executor 线程，不受 UI 消息队列
+                // 约束。若此刻正在改库密码（rekey），这里取到的是【旧】key/salt，
+                // 落盘可能插在 rekey 写盘之后，把新密文覆盖成旧密钥加密的文件
+                // → 一律拒绝，让用户稍后再触发一次保存即可。
+                if (VaultHolder.isRekeying()) {
+                    callback.onFailure("密码库正在改密，请稍后重试");
+                    return;
+                }
                 // 审计报告 S1：同锁内一次取整份会话快照——executor 排队期间用户
                 // 切库/换会话，也不会出现"A 库内容用 B 库密钥加密写进 B 库"的串库
                 VaultHolder.Snapshot snap = h.snapshot();

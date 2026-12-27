@@ -182,10 +182,20 @@ public class MainActivity extends AppCompatActivity {
                 .setNegativeButton("取消", null).show();
     }
 
-    /** 本地保存：复用会话 key/salt，并把库标记为"未同步"（推送成功后才会清）。 */
+    /** 本地保存：复用会话 key/salt，并把库标记为"未同步"（推送成功后才会清）。
+     *  实现方式：会话快照取 vid+vault+key+salt（副本）→ Storage.saveVault 内部
+     *  做 toJson + AES-GCM + 原子写（tmp+fsync+rename）+ meta 落盘；
+     *  neverUploaded 恒为 true——本地一有改动就算未同步，只有 doPush 成功后
+     *  才清掉这个标记（清晚了会漏掉"上传期间又被编辑"的情形，见 doPush 的 dirtySeq 比对）。 */
     private void persist() {
         VaultHolder h = VaultHolder.get();
         if (h.getVault() == null || h.getVid() == null) return;
+        // 审计新3：persist 只在 UI 线程调用，本不会与 rekey 的 UI 写盘交错；
+        // 这里再查一次门禁，是为了让"改密期间不写盘"这条不变式在代码里显式成立
+        if (VaultHolder.isRekeying()) {
+            toast("密码库正在改密，请稍候再保存");
+            return;
+        }
         // 审计报告 S6：会话刚被清（ks == null）时不能落盘——静默失败会让用户
         // 刚录入的凭据只在内存里，重新解锁后消失；明确提示让用户重试
         VaultHolder.KeySalt ks = h.getKeySalt();
@@ -303,14 +313,22 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void doPush(String account, String servicePwd) {
+        // 审计新3 残留：正在改库密码时不允许推送——本方法的后台线程会写
+        // vault.enc（快照落盘），与 rekey 的写盘竞争会留下旧密钥加密的文件
+        if (VaultHolder.isRekeying()) {
+            toast("密码库正在改密，请改动完成后再推送");
+            return;
+        }
         // 一次性捕获，防止中途切库导致把 meta/密文写到别的 vid
         final String vid0 = vid();
         final Vault v0 = vault();
         // B2 残留修复：一次性原子取 key/salt 快照（分两次调用中间可能被改密错配）
         VaultHolder.KeySalt ks = VaultHolder.get().getKeySalt();
-        final byte[] key = ks == null ? null : ks.key;
-        final byte[] salt = ks == null ? null : ks.salt;
+        if (ks == null) { toast("会话已锁定，请重新解锁后再推送"); return; }
+        final byte[] key = ks.key;
+        final byte[] salt = ks.salt;
         if (vid0 == null || v0 == null) { toast("请先在首页打开一个库"); return; }
+
         // 审计报告 A4/A5：UI 线程一次性完成序列化+加密快照；后台零共享可变状态
         final byte[] blob;
         final long pwdTime = v0.pwdTime;

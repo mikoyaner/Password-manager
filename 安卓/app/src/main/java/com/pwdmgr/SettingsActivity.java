@@ -125,6 +125,9 @@ public class SettingsActivity extends AppCompatActivity {
         // 顺序是先写盘后切凭据，写盘失败时凭据与内存都不曾改动（原子写保证
         // 磁盘要么旧文件完好要么新文件完整），无需回滚凭据。
         // 后台线程只剩 newSalt/deriveKey/encryptVault——纯 CPU，不碰共享状态。
+        // 审计新3 残留：executor 线程上的自动填充落库不受 UI 消息队列约束，
+        // 故整个 rekey 期间立"改密进行中"门禁，非 UI 线程的落库一律拒绝（见
+        // VaultHolder.isRekeying 与 PwdMgrAutofillService）。
         final Vault v = holder.getVault();
         long now = System.currentTimeMillis();
         String today = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date(now));
@@ -141,6 +144,7 @@ public class SettingsActivity extends AppCompatActivity {
             toast("序列化失败: " + e.getMessage());
             return;   // v 未被改动，无需回滚
         }
+        VaultHolder.setRekeying(true);   // 门禁起点：自此非 UI 线程落库一律拒绝
         toast("重新加密中…");
         new Thread(() -> {
             byte[] salt;
@@ -152,13 +156,18 @@ public class SettingsActivity extends AppCompatActivity {
                         Crypto.ARGON_M, Crypto.ARGON_T, Crypto.ARGON_P);
                 blob = Crypto.encryptVault(plain, key, salt);
             } catch (Exception e) {
+                VaultHolder.setRekeying(false);
                 runOnUiThread(() -> toast("修改失败: " + e.getMessage()));
                 return;   // v/凭据/磁盘都不曾改动
             }
             runOnUiThread(() -> {
                 try {
+                    // ① 写盘（原子写：tmp+fsync+rename，磁盘要么旧文件完好要么新文件完整）
                     storage.saveVaultSnapshot(vid, blob, fNow, fNow, fLabel, recCount, true);
+                    // ② 会话凭据换新（内部会清零被替换的旧 key/salt）
                     holder.setCredentials(newPwd, key, salt);
+                    // ③ 内存对象提交新元数据——①②③同在 UI 线程一条消息里，
+                    //    与 persist()/RecordEdit 保存天然串行，不存在交错窗口
                     v.pwdTime = fNow;
                     v.label = fLabel;
                     v.touch();
@@ -168,6 +177,8 @@ public class SettingsActivity extends AppCompatActivity {
                     // saveVaultSnapshot 原子写失败：磁盘旧文件完好，凭据与内存
                     // 都不曾改动（写盘在切凭据之前），无需回滚
                     toast("修改失败: " + e.getMessage());
+                } finally {
+                    VaultHolder.setRekeying(false);   // 门禁终点：解开放行落库
                 }
             });
         }).start();

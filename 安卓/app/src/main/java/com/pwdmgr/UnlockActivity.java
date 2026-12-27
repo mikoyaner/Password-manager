@@ -11,7 +11,12 @@ import androidx.appcompat.app.AppCompatActivity;
 
 import org.json.JSONObject;
 
-/** 解锁已有本地库（vid）。只输入密码库密码，绝不上传、不落盘。 */
+/** 解锁已有本地库（vid）。只输入密码库密码，绝不上传、不落盘。
+ *
+ * 流程：Intent 取 vid → 校验库存在（不存在直接退回首页，不给"半个界面"）→
+ * 用 meta 的 label 拼提示语 → submit() 派生并解密 → 成功则登记会话
+ * （VaultHolder.unlock 内部存 key/salt 副本）+ 记 lastVid + 跳首页。
+ */
 public class UnlockActivity extends AppCompatActivity {
 
     private Storage storage;
@@ -25,6 +30,7 @@ public class UnlockActivity extends AppCompatActivity {
         storage = new Storage(this);
         vid = getIntent().getStringExtra("vid");
         if (vid == null || !storage.vaultExists(vid)) {
+            // 只判"文件在不在"，不判"能不能解"——能不能解必须拿到密码才知道
             toast("库不存在，请返回首页");
             startActivity(new Intent(this, HomeActivity.class));
             finish();
@@ -41,6 +47,14 @@ public class UnlockActivity extends AppCompatActivity {
         ok.setOnClickListener(v -> submit());
     }
 
+    /** 提交解锁。
+     *  实现方式：loadVaultEx(vid, p) 内部做 Argon2id 派生 + AES-GCM 解密，
+     *  一次性返回 (Vault, key, salt)——key/salt 直接交给会话复用，
+     *  后续保存只换 nonce，不再重复跑 64MB 派生（这是保存能毫秒级的原因）。
+     *  判据：GCM 认证失败 == 密码错误或文件被篡改，统一 UnlockException，
+     *  所以这里不需要（也不该有）任何"密码对不对"的额外校验逻辑。
+     *  autofill_unlock：系统自动填充要求认证时，finishAffinity() 连同首页一起
+     *  关闭，好让系统在会话就绪后重新发起填充请求（否则原请求早已超时）。 */
     private void submit() {
         String p = pw.getText().toString();
         try {

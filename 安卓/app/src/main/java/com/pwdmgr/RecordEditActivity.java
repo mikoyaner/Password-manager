@@ -116,6 +116,19 @@ public class RecordEditActivity extends AppCompatActivity {
         if (t.isEmpty()) { toast("标题为必填项"); return; }
         boolean isKey = typeApikey.isChecked();
         try {
+            // 落盘前置检查（审计 S6+新3）：先确认"会话可用且不处于改密中"再动
+            // 内存对象——此前顺序是先 v.add/update 再取 key，一旦会话刚被清，
+            // 记录已进内存却没能落盘，用户以为保存成功了
+            VaultHolder.KeySalt ks = VaultHolder.get().getKeySalt();
+            if (ks == null) {
+                // 会话刚被清：输入保留在输入框里，重新解锁后可直接再点保存
+                toast("会话已锁定，请重新解锁后重试保存");
+                return;
+            }
+            if (VaultHolder.isRekeying()) {
+                toast("密码库正在改密，请稍候再保存");
+                return;
+            }
             Vault v = VaultHolder.get().getVault();
             if (isKey) {
                 String key = apikey.getText().toString();
@@ -130,13 +143,8 @@ public class RecordEditActivity extends AppCompatActivity {
                 if (editId == null) v.add("login", t, u, un, p, null, n);
                 else v.update(editId, "login", t, u, un, p, null, n);
             }
-            VaultHolder.KeySalt ks = VaultHolder.get().getKeySalt();
-            if (ks == null) {
-                // 审计报告 S6：会话刚被清时明确提示——输入保留在输入框里，
-                // 重新解锁后用户可直接再点保存
-                toast("会话已锁定，请重新解锁后重试保存");
-                return;
-            }
+            // 落盘：整库重新序列化 + AES-GCM + 原子写；neverUploaded=true 让
+            // 首页把它标成"未同步"，直到 doPush 成功才清（见 MainActivity.doPush）
             storage.saveVault(VaultHolder.get().getVid(), v,
                     ks.key, ks.salt, true);
             finish();
