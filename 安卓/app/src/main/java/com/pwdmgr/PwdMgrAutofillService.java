@@ -69,6 +69,12 @@ public class PwdMgrAutofillService extends AutofillService {
     public void onFillRequest(FillRequest request, CancellationSignal cancel, FillCallback callback) {
         List<FillContext> ctxs = request.getFillContexts();
         String pkg = lower(packageOf(ctxs.get(ctxs.size() - 1).getStructure()));
+        // 不参与本应用自己的密码框：编辑记录时系统会反过来提示“保存到密码管理器”，
+        // 形成重复保存/自我填充的弹窗（记录本来就是要写入本库的）
+        if (getPackageName().equals(pkg)) {
+            callback.onSuccess(null);
+            return;
+        }
         Parsed pf = parseAll(ctxs, pkg);
 
         if (pf.passwordId == null) { // 页面没有密码框，不参与
@@ -138,6 +144,10 @@ public class PwdMgrAutofillService extends AutofillService {
     public void onSaveRequest(SaveRequest request, SaveCallback callback) {
         List<FillContext> ctxs = request.getFillContexts();
         String pkg = lower(packageOf(ctxs.get(ctxs.size() - 1).getStructure()));
+        if (getPackageName().equals(pkg)) {
+            callback.onSuccess();   // 忽略自身包：不重复保存
+            return;
+        }
         Parsed pf = parseAll(ctxs, pkg);
         String pass = pf.passwordValue;
         if (pf.passwordId == null || TextUtils.isEmpty(pass)) {

@@ -27,7 +27,8 @@ public class HomeActivity extends AppCompatActivity {
 
     private Storage storage;
     private LinearLayout vaultList;
-    private TextView vaultCount, vaultEmpty;
+    private TextView vaultCount;
+    private View vaultEmpty;   // 布局里是空态卡片容器（LinearLayout），不是 TextView
     private boolean autofillUnlock;   // 由自动填充的认证 PendingIntent 拉起
 
     @Override

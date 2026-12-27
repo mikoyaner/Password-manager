@@ -6,8 +6,8 @@
 
     <androidx.appcompat.widget.Toolbar android:id="@+id/toolbar"
         android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="60dp"
-        android:background="@color/window" android:paddingLeft="16dp" android:paddingRight="6dp"
-        app:contentInsetStart="0dp" app:contentInsetEnd="0dp">
+        android:background="@color/window" android:paddingRight="6dp"
+        app:contentInsetStart="16dp" app:contentInsetEnd="0dp">
         <ImageButton android:id="@+id/sync" style="@style/Icon.Action" android:layout_width="44dp" android:layout_height="44dp"
             android:src="@drawable/ic_sync" android:tint="@color/primary" android:contentDescription="同步" />
     </androidx.appcompat.widget.Toolbar>
