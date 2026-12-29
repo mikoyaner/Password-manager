@@ -31,44 +31,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
-# Qt 绑定兼容层：优先 PyQt6；导入失败（如本机缺 6.11 所需的新版运行库）自动回退
-# PyQt5（打包时 spec 排除 PyQt6 即为纯 PyQt5 包）。两者 API 差异只有一处：
-# QAction 在 Qt6 位于 QtGui，在 Qt5 位于 QtWidgets。其余 scoped 枚举两版通用。
-if getattr(sys, "frozen", False):
-    # windowed 打包模式下 Qt 平台插件路径可能解析失败，显式指向包内目录
-    for _pp in (os.path.join(getattr(sys, "_MEIPASS", ""), "PyQt6", "Qt6", "plugins", "platforms"),
-                os.path.join(getattr(sys, "_MEIPASS", ""), "PyQt5", "Qt5", "plugins", "platforms"),
-                os.path.join(getattr(sys, "_MEIPASS", ""), "PyQt5", "Qt", "plugins", "platforms")):
-        if os.path.isdir(_pp):
-            os.environ.setdefault("QT_QPA_PLATFORM_PLUGIN_PATH", _pp)
-            break
-
-try:
-    # 审计更正：QLockFile 在 Qt5/Qt6 均属 QtCore（此前误放 QtGui 分支）
-    from PyQt6.QtCore import (QEvent, QLockFile, QRect, QSize, Qt, QTimer,
-                              pyqtSignal)
-    from PyQt6.QtGui import (QAction, QBrush, QColor, QFont, QGuiApplication, QKeySequence,
-                             QPainter, QPen)
-    from PyQt6.QtWidgets import (
-        QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-        QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-        QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressDialog,
-        QPushButton, QScrollArea, QShortcut, QSpinBox, QSplitter, QStackedWidget, QStyle,
-        QStyledItemDelegate, QTabWidget, QTextEdit, QToolButton, QVBoxLayout, QWidget,
-    )
-except ImportError:
-    from PyQt5.QtCore import (QEvent, QLockFile, QRect, QSize, Qt, QTimer,
-                              pyqtSignal)
-    from PyQt5.QtGui import (QBrush, QColor, QFont, QGuiApplication, QKeySequence, QPainter,
-                             QPen)
-    from PyQt5.QtWidgets import (
-        QAbstractItemView, QAction, QApplication, QCheckBox, QComboBox, QDialog,
-        QDialogButtonBox, QFileDialog, QFormLayout, QFrame, QHBoxLayout, QInputDialog,
-        QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-        QProgressDialog, QPushButton, QScrollArea, QShortcut, QSpinBox, QSplitter,
-        QStackedWidget, QStyle, QStyledItemDelegate, QTabWidget, QTextEdit, QToolButton,
-        QVBoxLayout, QWidget,
-    )
+# Qt 绑定统一由 qt_compat 选择；theme.py 也复用同一模块，绝不混用 PyQt5/PyQt6。
+from qt_compat import (  # noqa: F401
+    QT_BINDING, QAction, QApplication, QEvent, QKeySequence, QLockFile, QShortcut,
+    Qt, QTimer, pyqtSignal, QAbstractItemView, QBrush, QCheckBox, QColor, QComboBox,
+    QDialog, QDialogButtonBox, QFileDialog, QFont, QFormLayout, QFrame, QGuiApplication,
+    QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMenu, QMessageBox, QPainter, QPen, QProgressDialog, QPushButton,
+    QRect, QScrollArea, QSize, QSpinBox, QSplitter, QStackedWidget, QStyle,
+    QStyledItemDelegate, QTabWidget, QTextEdit, QToolButton, QVBoxLayout, QWidget,
+)
 
 import clipsec
 import crypto
@@ -1866,14 +1838,31 @@ class MainWindow(QMainWindow):
         minutes = int(self.cfg.get("auto_lock_minutes", 10) or 0)
         if minutes <= 0 or self._key is None:
             return
-        # 有模态/弹出窗口时不锁：编辑对话框正开着时把底下的库锁掉，用户点"保存"
-        # 会写进一个已被替换的空库对象。等窗口关掉后的下一次 tick 再锁。
-        if QApplication.activeModalWidget() is not None:
+        if clipsec.idle_ms() < minutes * 60 * 1000:
             return
-        if QApplication.activePopupWidget() is not None:
-            return
-        if clipsec.idle_ms() >= minutes * 60 * 1000:
-            self._lock(f"连续 {minutes} 分钟没有键盘鼠标操作，已自动锁定。")
+        # 超时安全优先：不能因用户留着一个编辑弹窗（里面可能正亮着明文密码）就
+        # 永远不自动锁。先拒绝/关闭所有模态框与弹出框（其 exec()/回调按"取消"收尾，
+        # 不会把未保存编辑写进空库），再清空主窗会话与详情页。
+        popups = {w for w in (QApplication.activeModalWidget(),
+                              QApplication.activePopupWidget()) if w is not None}
+        for w in QApplication.topLevelWidgets():
+            try:
+                if w is not self and (w.isModal() or bool(w.windowFlags() & Qt.WindowType.Popup)):
+                    popups.add(w)
+            except Exception:
+                pass
+        for w in list(popups):
+            try:
+                if hasattr(w, "reject"):
+                    w.reject()
+                else:
+                    w.close()
+            except Exception:
+                try:
+                    w.close()
+                except Exception:
+                    pass
+        self._lock(f"连续 {minutes} 分钟没有键盘鼠标操作，已自动锁定。")
 
     def _require_unlock(self) -> bool:
         """所有会动到库的操作的入口守卫：未解锁则先引导解锁。"""
@@ -1888,7 +1877,9 @@ class MainWindow(QMainWindow):
     def changeEvent(self, event):  # noqa: N802
         # 窗口一失焦就把明文重新遮住：切走窗口去别处粘贴时，详情页不该一直亮着密码
         if event.type() == QEvent.Type.WindowDeactivate:
-            self._mask_all()
+            # 只重新遮罩、保留跟踪条目：否则用户切回重新点"显示"（若条目被清）或
+            # 二次失焦时会失去跟踪。这里显式保留列表，下次失焦仍能遮罩。
+            self._mask_all(clear=False)
         super().changeEvent(event)
 
     # ---- 列表 ----
@@ -1948,10 +1939,21 @@ class MainWindow(QMainWindow):
                 w.setParent(None)
                 w.deleteLater()
 
-    def _mask_all(self):
-        for _lbl, _val, btn in self._secrets:
-            btn.setChecked(False)
-        self._secrets.clear()
+    def _mask_all(self, *, clear: bool = True):
+        """把详情页秘密字段全部恢复遮罩。
+
+        clear=False（窗口失焦）保留跟踪列表，确保"重新点显示 → 再次失焦"仍能遮住；
+        clear=True（切换记录/清空详情，旧控件即将销毁）同时清空跟踪列表。
+        """
+        for val, _value, btn in list(self._secrets):
+            try:
+                btn.setChecked(False)
+                val.setText(MASK)
+                btn.setText("显示")
+            except RuntimeError:
+                pass    # 控件已被 Qt 销毁时由随后的 clear 清理
+        if clear:
+            self._secrets.clear()
 
     def _render_detail(self, rec: dict):
         self._clear_detail()
@@ -2158,6 +2160,9 @@ class MainWindow(QMainWindow):
         except sync.UsernameTakenError as e:
             self._set_status("注册失败")
             QMessageBox.critical(self, "用户名已被占用", str(e))
+        except sync.ContactTakenError as e:
+            self._set_status("注册失败")
+            QMessageBox.critical(self, "联系方式已被绑定", str(e))
         except sync.NotFoundError as e:
             self._set_status("云端无库")
             QMessageBox.information(self, "云端无密码库", str(e))

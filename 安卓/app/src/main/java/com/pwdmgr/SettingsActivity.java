@@ -92,10 +92,12 @@ public class SettingsActivity extends AppCompatActivity {
             String c = cur.getText().toString();
             String p1 = np1.getText().toString();
             String p2 = np2.getText().toString();
-            if (!c.equals(holder.getPassword())) { toast("当前密码库密码错误"); return; }
+            if (holder.vaultOf(vid) == null) { toast("该库会话已关闭，请重新打开后再改密"); return; }
+            if (!c.equals(holder.passwordOf(vid))) { toast("当前密码库密码错误"); return; }
             if (p1.length() < 8) { toast("新密码库密码至少 8 位"); return; }
             if (!p1.equals(p2)) { toast("两次输入的新密码不一致"); return; }
-            if (!exportBeforePwdChange(holder)) return;  // 导出失败则中止改密
+            if (VaultHolder.isRekeying()) { toast("已有改密任务正在进行，请稍候"); return; }
+            if (!exportBeforePwdChange(holder, vid)) return;  // 导出失败则中止改密
             d.dismiss();
             changeVaultPwd(vid, holder, p1);
         });
@@ -103,8 +105,9 @@ public class SettingsActivity extends AppCompatActivity {
     }
 
     /** 规范 §12.3：改密前必须成功导出一份 CSV，失败则禁止改密。 */
-    private boolean exportBeforePwdChange(VaultHolder holder) {
-        Vault v = holder.getVault();
+    private boolean exportBeforePwdChange(VaultHolder holder, String targetVid) {
+        // 导出【目标 vid】的库（不能取 holder.getVault()——它随 currentVid 变化）
+        Vault v = holder.vaultOf(targetVid);
         if (v == null) return false;
         try {
             File dir = getExternalFilesDir(null);
@@ -136,8 +139,9 @@ public class SettingsActivity extends AppCompatActivity {
         // 审计新3 残留：executor 线程上的自动填充落库不受 UI 消息队列约束，
         // 故整个 rekey 期间立"改密进行中"门禁，非 UI 线程的落库一律拒绝（见
         // VaultHolder.isRekeying 与 PwdMgrAutofillService）。
-        final Vault v = holder.getVault();
-        if (v == null) { toast("请先在首页打开一个库"); return; }
+        final VaultHolder.Snapshot targetSnap = holder.snapshot(vid);
+        final Vault v = targetSnap == null ? null : targetSnap.vault;
+        if (v == null) { toast("目标库会话不可用，请重新打开后再改密"); return; }
         long now = System.currentTimeMillis();
         String today = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date(now));
         String oldDay = new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date(v.pwdTime));
@@ -178,12 +182,21 @@ public class SettingsActivity extends AppCompatActivity {
                 if (!alive()) { VaultHolder.setRekeying(false); return; }
                 try {
                     synchronized (v) {
-                        // ① 写盘（原子写：tmp+fsync+rename，磁盘要么旧文件完好要么新文件完整）
+                        // 0. 先核对【目标 vid 会话】代数未变（rekeying 期间 unlock/resume 已拒绝，正常必为真）
+                        if (!holder.isSessionCurrent(targetSnap)) {
+                            throw new java.io.IOException("目标库会话已变化，本次改密未写盘，请重试");
+                        }
+                        // ① 成对原子写盘（vault.enc + meta.json）：任一步失败磁盘回滚为旧的成对文件，
+                        //    此时凭据与内存都尚未动，注释承诺成立。
+                        byte[] prevDiskBlob = storage.readVaultBytes(vid);
+                        JSONObject prevMeta = storage.loadMeta(vid);
                         storage.saveVaultSnapshot(vid, blob, fNow, fNow, fLabel, recCount, true);
-                        // ② 会话凭据换新（内部会清零被替换的旧 key/salt）
-                        holder.setCredentials(newPwd, key, salt);
-                        // ③ 内存对象提交新元数据——①②③同在 UI 线程一条消息里，
-                        //    与 persist()/RecordEdit 保存天然串行，不存在交错窗口
+                        // ② 按显式 vid + 预期代数换目标会话凭据（绝不用 currentVid，绝不动其它库会话）
+                        if (!holder.setCredentials(vid, targetSnap.gen, newPwd, key, salt)) {
+                            storage.restoreDiskSnapshot(vid, prevDiskBlob, prevMeta);
+                            throw new IllegalStateException("目标会话代数在写盘后发生变化，已恢复磁盘旧文件");
+                        }
+                        // ③ 内存对象提交新元数据——①②③同在 UI 线程一条消息里
                         v.pwdTime = fNow;
                         v.label = fLabel;
                         v.touch();
@@ -273,13 +286,15 @@ public class SettingsActivity extends AppCompatActivity {
             try {
                 SyncClient c = newClient(account, oldPwd);
                 c.changeServicePwd(newPwd);
-                if (storage.getRememberServicePwd()) {
-                    SecretStore.saveServicePwd(this, account, newPwd);
-                } else {
-                    SecretStore.deleteServicePwd(this, account);
-                }
+                // 服务器端已改密成功：本机 Keystore 写失败绝不能报成"修改失败"误导用户拿旧密码重登
+                boolean localOk = storage.getRememberServicePwd()
+                        ? SecretStore.saveServicePwd(this, account, newPwd)
+                        : SecretStore.deleteServicePwd(this, account);
                 storage.setLastAccount(account);
-                runOnUiThread(() -> { if (alive()) toast("用户密码已修改"); });
+                runOnUiThread(() -> {
+                    if (alive()) toast(localOk ? "用户密码已修改"
+                            : "服务器密码已修改成功，但本机“记住密码”写入失败，请手动记住新密码");
+                });
             } catch (SyncClient.AuthException e) {
                 runOnUiThread(() -> { if (alive()) toast("当前用户密码错误"); });
             } catch (Exception e) {
@@ -325,8 +340,12 @@ public class SettingsActivity extends AppCompatActivity {
             try {
                 SyncClient c = newClient(account, pwd);
                 c.deleteAccount();
-                SecretStore.deleteServicePwd(this, account);
-                runOnUiThread(() -> { if (alive()) toast("账号已注销，云端库已全部删除"); });
+                boolean credCleared = SecretStore.deleteServicePwd(this, account);
+                runOnUiThread(() -> {
+                    if (!alive()) return;
+                    toast(credCleared ? "账号已注销，云端库已全部删除"
+                            : "账号已注销，但本机记住的旧密码清理失败，请忽略该账号残留凭据");
+                });
             } catch (SyncClient.AuthException e) {
                 runOnUiThread(() -> { if (alive()) toast("用户名或用户密码错误"); });
             } catch (Exception e) {

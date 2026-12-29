@@ -30,10 +30,14 @@ _SALT_LEN = 16
 # 闸门定义在 contacts（无项目内依赖），auth / contacts 共用同一把（审计 S1）。
 _ARGON2_SLOTS = contacts.ARGON2_SLOTS
 
-# D1：连续 5 次失败锁 15 分钟
+# D1：同一精确用户名连续 5 次失败锁 15 分钟；不可归属失败（空凭据/格式错/
+# 用户不存在）按原 IP 键同样 5 次封顶。另设同 IP 全失败汇总桶防跨真实账号喷洒：
+# 阈值必须高于单账号阈值，否则对 Alice 错 5 次仍会因 IP 桶锁死而同 IP 的 alice 一起 429。
 _ATTEMPT_MAX = 5
+_IP_SPRAY_MAX = int(os.environ.get("PWMGR_IP_SPRAY_MAX", "30"))
 _ATTEMPT_LOCK_SEC = 15 * 60
 _attempts: dict[str, list[float]] = {}
+_spray_attempts: dict[str, list[float]] = {}
 # 审计报告 C1：FastAPI 线程池并发访问，所有限流状态必须持锁
 _attempts_lock = threading.Lock()
 
@@ -96,26 +100,34 @@ def _prune(ip: str) -> list[float]:
 
 
 def _attempt_key(ip: str, username: Optional[str]) -> str:
-    """失败计数的键（审计 S5，两层）：
+    """失败计数的键（两层，且用户名大小写敏感）：
 
     - 没有可归属账号（Basic 格式错误、空凭据、**用户不存在**、注册冲突）→ ``ip``。
-      "用户不存在"必须留在 IP 键上：这条分支每次都跑一次同参数 Argon2（防时序
-      枚举用户名），若按用户名分键，攻击者每换一个不存在的用户名就多一次 64MiB
-      派生，C3 的放大防护会被绕空。
-    - 已存在用户的密码错误 → ``ip|用户名``（用户名小写归一）。
-
-    此前只有 IP 一层，且**任何一次成功登录都清空该 IP 的全部计数**：对目标账号
-    猜 4 次 → 用自家账号登一次清零 → 再猜 4 次……"连续 5 次锁 15 分钟"对定向
-    爆破形同虚设。现在成功只清"自己账号名下"的计数，动不了别人的。
+      用户不存在必须留在原 IP 键上，防每次换不存在用户名都触发一次 64MiB Argon2。
+    - 已存在用户的密码错误 → ``ip|精确用户名``。查库 ``WHERE username=?`` 是
+      大小写敏感的，这里绝不能再 ``.lower()``，否则 Alice 输错 5 次会误锁 Alice/alice
+      两个不同键中的另一个。
     """
-    u = (username or "").strip().lower()
+    u = (username or "").strip()
     return f"{ip}|{u}" if u else ip
 
 
+def _prune_spray(ip: str, now: float) -> list[float]:
+    lst = [t for t in _spray_attempts.get(ip, []) if now - t < _ATTEMPT_LOCK_SEC]
+    if lst:
+        _spray_attempts[ip] = lst
+    else:
+        _spray_attempts.pop(ip, None)
+    return lst
+
+
 def check_rate_limit(ip: str, username: Optional[str] = None) -> None:
-    """超阈值抛 429。给了 username 时同时查 IP 键与 ``ip|username`` 键。"""
+    """超阈值抛 429。同时检查不可归属 IP 桶、跨账号喷洒 IP 汇总桶和精确账号桶。"""
+    now = time.time()
     with _limiter_lock:
         if len(_prune(ip)) >= _ATTEMPT_MAX:
+            raise HTTPException(status_code=429, detail={"error": "rate_limited"})
+        if len(_prune_spray(ip, now)) >= _IP_SPRAY_MAX:
             raise HTTPException(status_code=429, detail={"error": "rate_limited"})
         key = _attempt_key(ip, username)
         if key != ip and len(_prune(key)) >= _ATTEMPT_MAX:
@@ -123,17 +135,21 @@ def check_rate_limit(ip: str, username: Optional[str] = None) -> None:
 
 
 def record_failure(ip: str, username: Optional[str] = None) -> None:
-    """记一次失败。username 为 None / 空 → 记在 IP 键（见 _attempt_key）。"""
+    """记一次失败。username 为空时记不可归属 IP 键；所有失败都计入 IP 喷洒汇总桶。"""
     now = time.time()
     key = _attempt_key(ip, username)
     with _limiter_lock:
         _attempts.setdefault(key, []).append(now)
+        _spray_attempts.setdefault(ip, []).append(now)
         # 控制内存：条目过多时清掉已经自然解锁、长期没有新失败的键
         if len(_attempts) > 512:
             stale = [k for k, v in _attempts.items()
                      if not v or now - v[-1] > _ATTEMPT_LOCK_SEC]
             for k in stale:
                 _attempts.pop(k, None)
+        if len(_spray_attempts) > 4096:
+            for k in [k for k in _spray_attempts if not _prune_spray(k, now)]:
+                _spray_attempts.pop(k, None)
 
 
 def clear_failures(ip: str, username: Optional[str] = None) -> None:
@@ -172,9 +188,14 @@ def rate_limit(key: str, limit: int, window_s: int = 60) -> None:
 
 
 # Basic 验证结果缓存（审计报告 C3）：有效账号高频请求不再每次跑 Argon2。
-# 键 = 原始 Authorization 头的 SHA-256；TTL 60s；改密/删号时按用户名失效。
+# 键 = 原始 Authorization 头的 SHA-256；值带验证时的 (salt, hash) 指纹。
+# 缓存命中时先查 SQLite 当前 hash/salt 比对：找回邮件跑在 mail_worker、手动重置跑在
+# manage.py 一次性进程，单靠本进程 invalidate_user_cache 清不到 API 常驻进程；
+# 指纹与 DB 当前值不一致（或用户已删除）立即判缓存失效，跨进程即时生效。
+# 指纹取自 verify 前读到的 row：verify 后、写缓存前若发生改密，写入的也是旧指纹，
+# 下一次命中同样会被 DB 比对拦下，不会形成"改密后又把旧密码写回缓存"的窗口。
 _PWD_TTL = 60
-_pwd_cache: dict[str, tuple[float, str]] = {}
+_pwd_cache: dict[str, tuple[float, str, bytes, bytes]] = {}
 _pwd_cache_lock = threading.Lock()
 
 
@@ -189,26 +210,33 @@ def _pwd_cache_get(authorization: str) -> Optional[str]:
         entry = _pwd_cache.get(key)
         if entry is None:
             return None
-        ts, username = entry
+        ts, username, salt, expected = entry
         if now - ts > _PWD_TTL:
             _pwd_cache.pop(key, None)
             return None
-        return username
+    row = store.get_user_auth_row(username)
+    fresh = (row is not None
+             and hmac.compare_digest(bytes(row["service_pwd_salt"]), salt)
+             and hmac.compare_digest(bytes(row["service_pwd_hash"]), expected))
+    if not fresh:
+        with _pwd_cache_lock:
+            _pwd_cache.pop(key, None)
+        return None
+    return username
 
 
-def _pwd_cache_put(authorization: str, username: str) -> None:
+def _pwd_cache_put(authorization: str, username: str, salt: bytes, expected: bytes) -> None:
     key = _cache_key(authorization)
     with _pwd_cache_lock:
         if len(_pwd_cache) > 1024:
             _pwd_cache.clear()
-        _pwd_cache[key] = (time.time(), username)
+        _pwd_cache[key] = (time.time(), username, bytes(salt), bytes(expected))
 
 
 def invalidate_user_cache(username: str) -> None:
-    """改密/删号后按用户名失效缓存（审计报告 C2）。"""
+    """改密/删号后按精确用户名失效本进程缓存（跨进程由 DB 指纹比对兜底）。"""
     with _pwd_cache_lock:
-        for k in [k for k, v in _pwd_cache.items()
-                  if v[1].lower() == username.lower()]:
+        for k in [k for k, v in _pwd_cache.items() if v[1] == username]:
             _pwd_cache.pop(k, None)
 
 
@@ -235,6 +263,9 @@ def basic_auth(request: Request,
 
     cached = _pwd_cache_get(authorization)
     if cached is not None:
+        # 缓存命中也要过账号桶：锁定期间即使手里有之前缓存的正确 Basic 头，
+        # 也不能绕过“连续失败 5 次锁 15 分钟”（与未命中路径语义一致）。
+        check_rate_limit(ip, cached)
         # 有效账号的高频请求不再重复 Argon2（审计报告 C3）。
         # 只清该账号名下的失败计数，IP 键不动（审计 S5，见 _attempt_key）。
         clear_failures(ip, cached)
@@ -274,6 +305,6 @@ def basic_auth(request: Request,
         raise HTTPException(status_code=401, detail={"error": "invalid_credentials"})
 
     clear_failures(ip, username)
-    _pwd_cache_put(authorization, username)
+    _pwd_cache_put(authorization, username, salt, expected)
     store.touch_last_login(username)
     return username

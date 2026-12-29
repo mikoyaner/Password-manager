@@ -82,17 +82,22 @@ public class VaultHolder {
      *  与本会话不再指向同一数组，drop/clearAll 的清零就不可能打到仍在使用的引用上。
      *  LockService.start 只为拿"划走最近任务"的 onTaskRemoved 回调——Activity 没有
      *  这个回调，必须借 Service。 */
-    public void unlock(String vid, Vault v, String pw, byte[] key, byte[] salt) {
+    public boolean unlock(String vid, Vault v, String pw, byte[] key, byte[] salt) {
         synchronized (lock) {
+            // rekey 门禁不仅挡自动填充落库，也挡解锁/切库：否则改密 Argon2 后台期间
+            // 另一入口解锁了 B，currentVid 变成 B 就会与 A 的改密写盘交错
+            if (rekeying) return false;
             sessions.put(vid, new Session(v, pw, copy(key), copy(salt), nextGen()));
             currentVid = vid;
         }
         LockService.start(appCtx);   // 让 Service 在"划走最近任务"时收到 onTaskRemoved
+        return true;
     }
 
-    /** 切回本进程已解锁过的库；返回 false 表示需要重新输入密码。 */
+    /** 切回本进程已解锁过的库；返回 false 表示需要重新输入密码或正在改密。 */
     public boolean resume(String vid) {
         synchronized (lock) {
+            if (rekeying) return false;
             if (sessions.containsKey(vid)) {
                 currentVid = vid;
                 LockService.start(appCtx);
@@ -131,6 +136,11 @@ public class VaultHolder {
 
     public String getPassword() {
         String vid = currentVid;
+        Session s = vid == null ? null : sessions.get(vid);
+        return s == null ? null : s.password;
+    }
+
+    public String passwordOf(String vid) {
         Session s = vid == null ? null : sessions.get(vid);
         return s == null ? null : s.password;
     }
@@ -198,6 +208,24 @@ public class VaultHolder {
         }
     }
 
+    /** 指定 vid 的会话快照（不要求它是 currentVid，改密针对目标库用）。 */
+    public Snapshot snapshot(String vid) {
+        synchronized (lock) {
+            Session s = vid == null ? null : sessions.get(vid);
+            if (s == null) return null;
+            return new Snapshot(vid, s.vault, s.key.clone(), s.salt.clone(), s.gen);
+        }
+    }
+
+    /** 快照对应 vid 的会话仍是同一代（允许 currentVid 指向别处，仅用于目标库改密校验）。 */
+    public boolean isSessionCurrent(Snapshot snap) {
+        synchronized (lock) {
+            if (snap == null) return false;
+            Session s = sessions.get(snap.vid);
+            return s != null && s.gen == snap.gen;
+        }
+    }
+
     /** 快照是否仍是当前会话（同 vid、同代数）。后台线程写盘前必须复核：
      *  排队期间若发生了拉取覆盖 / 改库密码 / 重新解锁，手里的内容和密钥都已过期，
      *  只比对 vid 是不够的——那几种操作都不会改 vid（审计 A3）。 */
@@ -235,20 +263,19 @@ public class VaultHolder {
         }
     }
 
-    /** 改密码库密码后替换 key/salt（下一次保存沿用新 key）。
-     *  同样只存副本——旧数组的引用交给本方法调用方，本会话此后清零互不影响。 */
-    public void setCredentials(String pw, byte[] key, byte[] salt) {
+    /** 改密码库密码后替换【指定 vid】会话的 key/salt（绝不取 currentVid），并核对代数未变。
+     *  同样只存副本；成功返回 true 并换新一代代数，目标会话不存在或代数已变返回 false 不动任何东西。 */
+    public boolean setCredentials(String vid, long expectedGen, String pw, byte[] key, byte[] salt) {
         synchronized (lock) {
-            String vid = currentVid;
             Session s = vid == null ? null : sessions.get(vid);
-            if (s != null) {
-                s.password = pw;
-                byte[] oldKey = s.key, oldSalt = s.salt;
-                s.key = copy(key);
-                s.salt = copy(salt);
-                wipe(oldKey); wipe(oldSalt);   // 被替换掉的旧密钥即刻消失
-                s.gen = nextGen();
-            }
+            if (s == null || s.gen != expectedGen) return false;
+            s.password = pw;
+            byte[] oldKey = s.key, oldSalt = s.salt;
+            s.key = copy(key);
+            s.salt = copy(salt);
+            wipe(oldKey); wipe(oldSalt);   // 被替换掉的旧密钥即刻消失
+            s.gen = nextGen();
+            return true;
         }
     }
 

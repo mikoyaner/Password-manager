@@ -1,13 +1,13 @@
-# 密码管理器 · 电脑端 (Windows / PyQt6)
+# 密码管理器 · 电脑端（Windows / PyQt5）
 
-本地端到端加密的密码管理器桌面端。数据用主密码在本机加密后存 `vault.enc`，
-可经你的乌班图服务器与其他设备同步（服务器只存密文）。
+本地端到端加密的密码管理器桌面端。数据用密码库密码在本机加密后存 `vault.enc`，
+可经自建服务器与其他设备同步（服务器只存密文与用户密码 verifier）。
 
 ## 运行
 
-**双击 `启动.bat` 即可**（首次会自动建虚拟环境并装依赖）。
+**双击 `启动.bat`**（优先使用本目录 `.venv`，否则用系统 `python`）。
 
-或手动：
+或手动创建虚拟环境运行：
 
 ```bash
 python -m venv .venv
@@ -15,46 +15,41 @@ python -m venv .venv
 .venv\Scripts\python.exe app.py
 ```
 
-## ⚠️ 重要：不要用 Anaconda 的 Python 直接跑
-
-本机的 `python` 默认指向 Anaconda（`Anaconda 安装目录`）。Anaconda 自带的 DLL 与
-PyPI 版 PyQt6 冲突，直接 `python app.py` 会报：
-
-```
-ImportError: DLL load failed while importing QtCore: 找不到指定的程序
-```
-
-**必须用本目录的独立 venv**（`启动.bat` 已自动处理）。venv 里固定使用
-`PyQt6 6.7.1` 组合——6.11 版在本机有 ABI 不匹配问题，勿随意升级。
+- 默认依赖与打包口径均为 **PyQt5**（`requirements.txt`：`PyQt5>=5.15,<6`）。
+- 只装 PyQt6 的环境也能从源码运行：`qt_compat.py` 在找不到 PyQt5 时回退 PyQt6；
+  `app.py` 与 `theme.py` 统一从 `qt_compat` 导入，不会混用两套绑定。
+- 建议用独立 venv 运行，避免与其它 Python 发行版自带 Qt 库发生 DLL 冲突。
 
 ## 功能
 
-- 主密码解锁 / 首次创建（主密码只在本机内存中用于派生密钥，绝不上传）
+- 本地库按 vid 编号，与服务器账号解耦：打开本地库 / 新建本地库 / 从服务器拉取
 - 两类记录：网站登录（标题/网址/用户名/密码）、API Key（标题/key/备注）
-- 搜索、新增、编辑、删除（软删除墓碑，跨设备传播）
-- 内置密码生成器；一键复制，30 秒后自动清空剪贴板
-- 闲置 5 分钟自动锁定
-- CSV 导出（明文，导出前二次确认）
-- 服务器同步（乐观锁 + 客户端明文合并）
+- 搜索、新增、编辑、删除（软删除墓碑）、CSV 导出与导入（明文导出前二次确认）
+- 内置密码生成器；复制密码不进 Win+V 历史、不上云，按设置自动清空剪贴板
+- 浅色 / 深色 / 跟随系统主题；无键鼠操作默认 10 分钟自动锁定（有弹窗到点也锁）
+- 窗口失焦自动遮罩密码/API Key；服务器同步为整库多版本（云端每账号保留最新 5 份）
 
 ## 数据位置
 
-- 库文件：`%APPDATA%\PwdMgr\vault.enc`
-- 配置：`%APPDATA%\PwdMgr\config.json`（不含主密码/密钥）
+- 打包版 `密码管理器.exe`：便携模式，数据在 exe 同目录 `vaults\<vid>\` 与 `config.json`。
+- 源码运行：`%APPDATA%\PwdMgr\vaults\<vid>\{vault.enc,meta.json,sync.log}`，配置 `%APPDATA%\PwdMgr\config.json`。
+- 用户服务密码（若勾选记住）存 Windows 凭据管理器，不写进配置文件。
 
 ## 首次配置同步
 
-「设置 → 服务器与同步设置」填写：
+在首页、登录弹窗或主界面「更多 → 设置…」填写：
 - 服务器地址：`https://<服务器地址>:8443`（只接受 https）
-- 证书指纹：服务器自签证书的 SHA-256，见 `../server/DEPLOY.md`
-- 账号：首次先在「同步 → 注册账号」建服务器账号，之后用「用户名 + 用户密码」登录（没有同步令牌）
+- 证书 SHA-256 指纹：见 `../server/DEPLOY.md`
+- 先在「注册账号」建服务器账号，再用「用户名 + 用户密码」登录（没有同步令牌）
 
 ## 模块
 
 | 文件 | 职责 |
 |---|---|
-| `crypto.py` | Argon2id 派生 + AES-256-GCM，`vault.enc` 读写（规范第 2/3 节） |
-| `vault.py` | 记录模型 + CRUD + 跨设备合并（规范第 4/5 节） |
-| `sync.py` | 同步客户端 + 乐观锁重试（规范第 6 节） |
-| `storage.py` | 本地库/配置读写 + CSV 导出（规范第 7/8 节） |
-| `app.py` | PyQt6 图形界面 |
+| `qt_compat.py` | 唯一 Qt 绑定选择层与 Qt5/Qt6 模块差异收口 |
+| `theme.py` | 浅色/深色配色令牌、QSS、图标按钮 |
+| `crypto.py` | Argon2id 派生 + AES-256-GCM，`vault.enc` 读写 |
+| `vault.py` | 记录模型 + CRUD + CSV |
+| `sync.py` | HTTPS + 证书指纹 pinning 的同步客户端 |
+| `storage.py` | 本地多库/配置读写 + 原子覆盖 |
+| `app.py` | 桌面图形界面 |

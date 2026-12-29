@@ -3,7 +3,7 @@
 本地端到端加密的跨设备密码管理器。**三端**：
 
 ```
-window/  电脑端   Python 3 + PyQt6
+window/  电脑端   Python 3 + PyQt5（打包与默认依赖；源码亦兼容仅装 PyQt6）
 安卓/    手机端   Java + Android SDK (minSdk 26 / compileSdk 34)
 server/  同步服务器  Python + FastAPI + SQLite，uvicorn 内建 HTTPS（你的服务器地址:8443）
 ```

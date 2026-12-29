@@ -9,8 +9,8 @@
   python manage.py health
 
 约定：本脚本与 API 进程共用同一个 SQLite（WAL），所有写操作都经 store 层
-的进程内锁 + 事务；因此改密/重绑之后 API 进程里的 Basic 验证缓存最多
-60 秒自然过期（跨进程无法即时失效，见 auth._PWD_TTL）。
+的进程内锁 + 事务；改密/重置后 API 缓存命中会核对 DB 当前 salt/hash 指纹，
+旧密码在 API 进程里立即失效，不存在跨进程 60 秒残留窗口（见 auth._pwd_cache_get）。
 """
 import sys
 
@@ -97,6 +97,7 @@ def _reset_password(username: str, new_pwd: str):
     # 审计报告 A7：管理员改密后作废该用户全部待确认码——否则旧确认码仍可在
     # 15 分钟内把刚设的密码换回随机临时密码
     forgot._drop_pending_for_user(username)
+    auth.invalidate_user_cache(username)
     print(f"reset ok for: {username}")
 
 

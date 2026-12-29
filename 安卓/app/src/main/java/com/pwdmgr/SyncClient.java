@@ -43,6 +43,9 @@ public class SyncClient {
     public static class UsernameTakenException extends SyncException {
         public UsernameTakenException(String m) { super(m); }
     }
+    public static class ContactTakenException extends SyncException {
+        public ContactTakenException(String m) { super(m); }
+    }
     public static class NotFoundException extends SyncException {
         public NotFoundException(String m) { super(m); }
     }
@@ -261,7 +264,17 @@ public class SyncClient {
                 body.put("ciphertext", Base64.getEncoder().encodeToString(ciphertext));
             }
             Resp r = request("/register", "POST", body.toString(), false);
-            if (r.status == 409) throw new UsernameTakenException("用户名已被占用");
+            if (r.status == 409) {
+                String code = "";
+                try {
+                    JSONObject d = r.json().optJSONObject("detail");
+                    if (d != null) code = d.optString("error", "");
+                } catch (Exception ignore) {}
+                if ("contact_taken".equals(code)) {
+                    throw new ContactTakenException("该邮箱或手机号已被其他账号绑定");
+                }
+                throw new UsernameTakenException("用户名已被占用");
+            }
             if (r.status != 200) throw new SyncException("注册失败 (" + r.status + "): " + extractErr(r.body));
             return r.json();
         } catch (SyncException e) {

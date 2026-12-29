@@ -274,45 +274,47 @@ def _load_resend_nolock() -> dict:
 
 
 def _write_resend_nolock(d: dict) -> None:
-    try:
-        write_json_atomic(_resend_path(), d)
-    except Exception:
-        log.exception("resend state save failed")
+    """写重发状态。写失败必须抛给调用方：吞掉异常会让下一次从空文件重计，
+    磁盘满/权限异常时"每小时 3 次"防轰炸限制就失效（fail-open）。"""
+    write_json_atomic(_resend_path(), d)
 
 
 def _resend_allowed(username: str) -> bool:
-    """重发频率限制：每用户每小时最多 3 次（审计报告 P1-8 的 DoS 口）。"""
+    """重发频率限制：每用户每小时最多 3 次。状态写不进去时 fail-closed 拒绝本次
+    重发（返回 False），绝不放行无计数重发。"""
     now_ms = int(time.time() * 1000)
-    with _file_lock():
-        d = _load_resend_nolock()
-        lst = [t for t in d.get(username, []) if now_ms - t < _RESEND_WINDOW_MS]
-        if len(lst) >= _RESEND_LIMIT:
-            _write_resend_nolock({**d, username: lst})
-            return False
-        lst.append(now_ms)
-        d[username] = lst
-        _write_resend_nolock(d)
-        return True
+    try:
+        with _file_lock():
+            d = _load_resend_nolock()
+            lst = [t for t in d.get(username, []) if now_ms - t < _RESEND_WINDOW_MS]
+            if len(lst) >= _RESEND_LIMIT:
+                _write_resend_nolock({**d, username: lst})
+                return False
+            lst.append(now_ms)
+            d[username] = lst
+            _write_resend_nolock(d)
+            return True
+    except Exception:
+        log.exception("resend state save failed; refusing resend (fail-closed)")
+        return False
 
 
 def retract_resend(username: str) -> None:
-    """投递失败时回退本轮 _resend_allowed 记入的重发时间戳。
-
-    否则 SMTP 连续故障时，worker 的重试轮次会被误计为用户重发，
-    第 4 轮起 RESEND_LIMITED 直接把申请邮件标已读丢弃——
-    SMTP 恢复后申请已永久丢失，重试/放弃机制全部失效。
-    """
+    """投递失败时回退本轮 _resend_allowed 记入的重发时间戳（尽力而为）。"""
     now_ms = int(time.time() * 1000)
-    with _file_lock():
-        d = _load_resend_nolock()
-        lst = [t for t in d.get(username, []) if now_ms - t < _RESEND_WINDOW_MS]
-        if lst:
-            lst.pop()          # 撤销最近一次（即本轮 begin_reset 记入的那次）
-        if lst:
-            d[username] = lst
-        else:
-            d.pop(username, None)
-        _write_resend_nolock(d)
+    try:
+        with _file_lock():
+            d = _load_resend_nolock()
+            lst = [t for t in d.get(username, []) if now_ms - t < _RESEND_WINDOW_MS]
+            if lst:
+                lst.pop()          # 撤销最近一次（即本轮 begin_reset 记入的那次）
+            if lst:
+                d[username] = lst
+            else:
+                d.pop(username, None)
+            _write_resend_nolock(d)
+    except Exception:
+        log.exception("retract resend state failed")
 
 
 # ---- 核心流程 ----

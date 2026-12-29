@@ -28,7 +28,11 @@ class PinError(SyncError):
 
 
 class UsernameTakenError(SyncError):
-    """409 用户名已被占用。"""
+    """409 用户名已被占用（含服务端旧版 409 回退）。"""
+
+
+class ContactTakenError(SyncError):
+    """409 邮箱/手机号已被其他账号绑定。"""
 
 
 class NotFoundError(SyncError):
@@ -164,6 +168,8 @@ class SyncClient:
         status, resp = _request(self._url("/register"), method="POST",
                                 body=body, cert_fingerprint=self.fp)
         if status == 409:
+            if _extract_err(resp) == "contact_taken":
+                raise ContactTakenError("该邮箱或手机号已被其他账号绑定，请换一个联系方式或先登录原账号")
             raise UsernameTakenError("用户名已被占用")
         if status != 200:
             raise SyncError(f"注册失败 ({status}): {_extract_err(resp)}")

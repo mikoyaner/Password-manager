@@ -25,7 +25,7 @@ public final class ClipboardGuard {
     private ClipboardGuard() {}
 
     /** 复制并登记到期时间（clearSeconds <= 0 表示用户设置了"不清空"）。 */
-    public static void set(Context c, String v, int clearSeconds) {
+    public static synchronized void set(Context c, String v, int clearSeconds) {
         value = v;
         expireAt = clearSeconds > 0 ? System.currentTimeMillis() + clearSeconds * 1000L : 0;
         try {
@@ -44,37 +44,52 @@ public final class ClipboardGuard {
     public static void set(String v) { set(null, v, 0); }
 
     /** 回到前台时调用：到了约定时间就清。 */
-    public static void clearIfExpired(Context c) {
+    public static synchronized void clearIfExpired(Context c) {
         long t = expireAt;
         if (t != 0 && System.currentTimeMillis() >= t) clearIfOurs(c);
     }
 
-    public static void clearIfOurs(Context c) {
+    public static synchronized void clearIfOurs(Context c) {
         String v = value;
-        value = null;
-        expireAt = 0;
-        if (v == null || c == null) return;
+        if (v == null || c == null) {
+            value = null; expireAt = 0;
+            return;
+        }
         try {
             ClipboardManager cm =
                     (ClipboardManager) c.getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm == null) return;
-            ClipData cur;
+            if (cm == null) return;   // 保留跟踪，下次再试
+
+            boolean readOk = false;
+            ClipData cur = null;
             try {
                 cur = cm.getPrimaryClip();
+                readOk = true;
             } catch (Exception ignore) {
-                // 部分 ROM 在后台禁止读剪贴板：读不到就直接清（注释中的约定）
-                cm.setPrimaryClip(ClipData.newPlainText("", ""));
-                return;
+                readOk = false;       // 后台禁读：直接走下方覆盖清空
             }
-            if (cur == null) return;                      // 已经空了
-            boolean ours = false;
-            try {
-                if (cur.getItemCount() > 0) {
-                    CharSequence t = cur.getItemAt(0).coerceToText(c);
-                    ours = t != null && v.contentEquals(t);
+            if (readOk && cur != null) {
+                boolean ours = false;
+                try {
+                    if (cur.getItemCount() > 0) {
+                        CharSequence t = cur.getItemAt(0).coerceToText(c);
+                        ours = t != null && v.contentEquals(t);
+                    }
+                } catch (Exception ignore) {}
+                if (!ours) {
+                    // 明确读到了别人的新剪贴板内容：不抹掉用户的剪贴板，结束跟踪即可
+                    value = null; expireAt = 0;
+                    return;
                 }
-            } catch (Exception ignore) {}
-            if (ours) cm.setPrimaryClip(ClipData.newPlainText("", ""));
-        } catch (Exception ignore) {}
+            }
+            // cur == null（Android 10+ 后台读常返回 null，不等于剪贴板已空）或读异常：
+            // 绝不能直接 return——直接写空剪贴板覆盖，成功后再清跟踪状态。
+            cm.setPrimaryClip(ClipData.newPlainText("", ""));
+            value = null;
+            expireAt = 0;
+        } catch (Exception e) {
+            // 后台写剪贴板也被系统拒绝：保留跟踪并保持"已到期"状态，回前台 onResume 时补清
+            expireAt = System.currentTimeMillis();
+        }
     }
 }

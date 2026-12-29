@@ -76,22 +76,28 @@ public class UnlockActivity extends AppCompatActivity {
         ok.setEnabled(false);
         final String fP = p;
         // 审计 A7：Argon2id 派生 + 解密放到后台线程，期间显示进度弹窗
-        Ui.runHeavy(this, "正在解锁…", () -> storage.loadVaultEx(vid, fP), opened -> {
-            busy = false;
-            VaultHolder.get().unlock(vid, opened.vault, fP, opened.key, opened.salt);
-            storage.setLastVid(vid);
-            startActivity(new Intent(this, MainActivity.class));
-            if (getIntent().getBooleanExtra("autofill_unlock", false)) {
-                // 自动填充认证流程：连同首页一起关闭，让系统重新发起填充请求
-                finishAffinity();
-            } else {
-                finish();
+        Ui.runHeavy(this, "正在解锁…", () -> storage.loadVaultEx(vid, fP), (host, opened) -> {
+            UnlockActivity self = (UnlockActivity) host;
+            self.busy = false;
+            self.ok.setEnabled(true);
+            if (!VaultHolder.get().unlock(vid, opened.vault, fP, opened.key, opened.salt)) {
+                self.toast("密码库正在改密，请稍后重试解锁");
+                return;
             }
-        }, e -> {
-            busy = false;
-            ok.setEnabled(true);
-            if (e instanceof Crypto.UnlockException) toast("密码库密码错误或数据损坏");
-            else toast("打开失败: " + e.getMessage());
+            self.storage.setLastVid(vid);
+            host.startActivity(new Intent(host, MainActivity.class));
+            if (host.getIntent().getBooleanExtra("autofill_unlock", false)) {
+                // 自动填充认证流程：连同首页一起关闭，让系统重新发起填充请求
+                host.finishAffinity();
+            } else {
+                host.finish();
+            }
+        }, (host, e) -> {
+            UnlockActivity self = (UnlockActivity) host;
+            self.busy = false;
+            self.ok.setEnabled(true);
+            if (e instanceof Crypto.UnlockException) self.toast("密码库密码错误或数据损坏");
+            else self.toast("打开失败: " + e.getMessage());
         });
     }
 

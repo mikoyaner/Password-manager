@@ -55,8 +55,9 @@ worklog.md
 # 本机环境变量文件
 .secrets.env
 
-# ZCode 会话内部文件
+# ZCode / 本机代理会话内部文件
 .zcode/
+.workbuddy/
 server/forgot_pending.json
 server/*.scan.json
 server/forgot.log

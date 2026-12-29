@@ -241,7 +241,8 @@ def register(req: RegisterReq, request: Request):
         raise HTTPException(status_code=400, detail={"error": "invalid_contact"})
     if store.contact_taken(email_uniq, phone_uniq):
         auth.record_failure(ip)
-        log.info("register conflict: contact taken"); raise HTTPException(status_code=409, detail={"error": "register_conflict"})
+        log.info("register conflict: contact taken")
+        raise HTTPException(status_code=409, detail={"error": "contact_taken"})
 
     # 先把可选的首版密文校验完再建账号：密文非法时不留下半个账号
     raw: bytes | None = None
@@ -252,7 +253,7 @@ def register(req: RegisterReq, request: Request):
 
     if store.user_exists(req.username):
         auth.record_failure(ip)
-        raise HTTPException(status_code=409, detail={"error": "register_conflict"})
+        raise HTTPException(status_code=409, detail={"error": "username_taken"})
 
     salt = auth.new_salt()
     verifier = auth.derive_verifier(req.service_pwd, salt)
@@ -282,8 +283,9 @@ def register(req: RegisterReq, request: Request):
         # 此前用 "uniq" in ... 判断——"users.username" 不含 uniq 所以碰巧没误判，
         # 但判据与实际索引名脱钩，索引一改名就静默走错分支（审计 S10）。
         if "_uniq" in str(e).lower():
-            log.info("register conflict: contact taken"); raise HTTPException(status_code=409, detail={"error": "register_conflict"})
-        raise HTTPException(status_code=409, detail={"error": "register_conflict"})
+            log.info("register conflict: contact taken")
+            raise HTTPException(status_code=409, detail={"error": "contact_taken"})
+        raise HTTPException(status_code=409, detail={"error": "username_taken"})
     except Exception as e:
         # 审计 S4：内部异常文本不回传客户端（可能带表名/路径/驱动细节），只进日志
         auth.record_failure(ip)

@@ -75,8 +75,8 @@ def run():
     real_exists = store.user_exists
     store.user_exists = lambda u: False
     try:
-        r = _reg(c, "alice", "password123")
-        assert r.status_code == 409, (r.status_code, r.text)
+        r = _reg(c, "alice", "password123", email="alice-race@example.com")
+        assert r.status_code == 409 and r.json()["detail"]["error"] == "username_taken", (r.status_code, r.text)
     finally:
         store.user_exists = real_exists
     # 首版库写入失败时整体回滚：直接用重复用户名调事务函数
@@ -144,7 +144,7 @@ def run():
     assert c.get("/vaults", headers=_auth("dave", "newpassword1")).status_code == 401
 
     # 10. X-Forwarded-For 不再能绕过限流
-    auth._attempts.clear()
+    auth._attempts.clear(); auth._spray_attempts.clear()
     for i in range(5):
         r = c.get("/vaults", headers={**_auth("alice", "wrong-password"),
                                       "X-Forwarded-For": f"10.9.9.{i}"})
@@ -155,7 +155,7 @@ def run():
 
     # 10b. 审计 S5：失败计数两层。此前"任意一次成功登录清空该 IP 全部计数"——
     #      对目标账号猜 4 次 → 用自家账号登一次清零 → 再猜 4 次，锁定形同虚设。
-    auth._attempts.clear()
+    auth._attempts.clear(); auth._spray_attempts.clear()
     auth._pwd_cache.clear()     # 清掉前面用例留下的 60s 验证缓存，强制走 Argon2 路径
     for i in range(4):
         assert c.get("/vaults", headers=_auth("alice", "wrong-password")).status_code == 401
@@ -169,7 +169,7 @@ def run():
     r = c.get("/vaults", headers=_auth("carol", "password123"))
     assert r.status_code == 200, (r.status_code, r.text, dict(auth._attempts))
     # 成功登录只清"自己账号名下"的计数：4 次失败后登录成功 → 计数应从头开始
-    auth._attempts.clear()
+    auth._attempts.clear(); auth._spray_attempts.clear()
     for i in range(4):
         assert c.get("/vaults", headers=_auth("alice", "wrong-password")).status_code == 401
     assert c.get("/vaults", headers=_auth("alice", "password123")).status_code == 200
@@ -177,17 +177,17 @@ def run():
         "成功登录后自己账号的失败计数应清零"
     # IP 键（用户不存在/格式错误）：每次失败都跑一次防枚举的 Argon2，必须按 IP 封顶，
     # 且不因成功登录而清零——否则"探 4 个用户名 + 自家账号登一次"可无限循环
-    auth._attempts.clear()
+    auth._attempts.clear(); auth._spray_attempts.clear()
     for i in range(4):
         assert c.get("/vaults", headers=_auth(f"ghost{i}", "password123")).status_code == 401
     assert c.get("/vaults", headers=_auth("carol", "password123")).status_code == 200
     assert c.get("/vaults", headers=_auth("ghost8", "password123")).status_code == 401
     assert c.get("/vaults", headers=_auth("ghost9", "password123")).status_code == 429, \
         "用户不存在类失败按 IP 封顶，且不因成功登录清零（旧行为：这里仍是 401）"
-    auth._attempts.clear()
+    auth._attempts.clear(); auth._spray_attempts.clear()
 
     # 11. 忘记密码 v2.8：联系方式哈希存储 + 两步确认 + 随机临时密码
-    auth._attempts.clear()
+    auth._attempts.clear(); auth._spray_attempts.clear()
     auth._pwd_cache.clear()
     import re as _re  # noqa: E402
     import forgot as forgot_mod  # noqa: E402
@@ -291,9 +291,9 @@ def run():
 
     # 12. 联系方式唯一性：A 绑定的邮箱/手机，B 不能再绑（归一化后比对）
     r = _reg(c, "gina", "password123", email="ERIN@example.com")
-    assert r.status_code == 409 and r.json()["detail"]["error"] == "register_conflict", r.text
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "contact_taken", r.text
     r = _reg(c, "gina", "password123", phone="138 0013 8000")
-    assert r.status_code == 409 and r.json()["detail"]["error"] == "register_conflict", r.text
+    assert r.status_code == 409 and r.json()["detail"]["error"] == "contact_taken", r.text
     assert c.get("/vaults", headers=_auth("gina", "password123")).status_code == 401
 
     # 13. 审计日志：文件生成、结果齐全、发件人打码、180 天清理（删 90 天前行）
@@ -543,14 +543,15 @@ def run():
     # T5（审计 S8）：状态文件写不进去（磁盘满/目录只读）不得让 worker 崩溃——
     # 此前三处 _save_state 都没有 try，OSError 穿过只负责 logout 的 finally 直接
     # 让进程异常退出，本轮已标 \Seen 的邮件的去重记录随之丢失。
-    _orig_wja = forgot_mod.write_json_atomic
+    # 只模拟 worker 扫描状态 _save_state 写失败；重发配额状态仍走正常存储。
+    # （若全局 write_json_atomic 都写失败，S6 防轰炸必须 fail-closed 拒绝重发，另行测试。）
+    _orig_save_state = mw._save_state
 
-    def _disk_full(path, obj):
+    def _disk_full_state(*a, **k):
         raise OSError(28, "No space left on device")
 
-    forgot_mod.write_json_atomic = _disk_full
+    mw._save_state = _disk_full_state
     try:
-        m5 = _fresh_mail("erin@example.com", "erin")
         m5 = _EM2()
         m5["From"] = "erin@example.com"
         m5["To"] = "admin@test"
@@ -561,9 +562,9 @@ def run():
         mail_box.append(m5.as_bytes())
         _FakeSMTP.sent.clear()
         assert mw.main() == 0, "状态存盘失败不得让 worker 以异常退出"
-        assert len(_FakeSMTP.sent) == 1, "存盘失败不应影响本轮邮件本身的处理"
+        assert len(_FakeSMTP.sent) == 1, "扫描状态存盘失败不应影响本轮邮件本身的处理"
     finally:
-        forgot_mod.write_json_atomic = _orig_wja
+        mw._save_state = _orig_save_state
 
     _imaplib.IMAP4_SSL = real_imap
     _smtplib.SMTP_SSL = real_smtp
@@ -611,7 +612,7 @@ def run():
     assert auth._ARGON2_SLOTS is _contacts.ARGON2_SLOTS
 
     # 19. 审计 S4：注册内部异常只写日志，响应不得带驱动/路径等异常文本
-    auth._attempts.clear()
+    auth._attempts.clear(); auth._spray_attempts.clear()
     _real_create = store.create_user_and_vault
 
     def _boom(**kw):
@@ -625,7 +626,7 @@ def run():
         assert "db-explode" not in r.text and "secret" not in r.text
     finally:
         store.create_user_and_vault = _real_create
-    auth._attempts.clear()
+    auth._attempts.clear(); auth._spray_attempts.clear()
 
     print("server v2.8 e2e: all ok")
 

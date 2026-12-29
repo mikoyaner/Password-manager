@@ -32,9 +32,16 @@ public final class SecretStore {
         }
     }
 
-    public static void saveServicePwd(Context ctx, String user, String pwd) {
-        SharedPreferences p = prefs(ctx);
-        if (p != null) p.edit().putString(user, pwd).apply();
+    /** 写入记住的服务密码，返回是否真正持久化成功（commit 同步完成；失败返回 false 不抛异常）。
+     *  调用方必须全部在后台线程调用，且远程操作已成功时不得把本地存储失败报成远程失败。 */
+    public static boolean saveServicePwd(Context ctx, String user, String pwd) {
+        if (user == null || user.isEmpty()) return false;
+        try {
+            SharedPreferences p = prefs(ctx);
+            return p != null && p.edit().putString(user, pwd).commit();
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     public static String loadServicePwd(Context ctx, String user) {
@@ -49,8 +56,13 @@ public final class SecretStore {
         }
     }
 
-    public static void deleteServicePwd(Context ctx, String user) {
-        SharedPreferences p = prefs(ctx);
-        if (p != null && user != null) p.edit().remove(user).apply();
+    public static boolean deleteServicePwd(Context ctx, String user) {
+        if (user == null || user.isEmpty()) return true;
+        try {
+            SharedPreferences p = prefs(ctx);
+            return p == null || p.edit().remove(user).commit();
+        } catch (Exception e) {
+            return false;
+        }
     }
 }

@@ -251,5 +251,20 @@ sudo usermod -L <旧账号>      # 禁用登录；日常管理号则保留原样
 - `server/.env`、`deploy_key(.pub)`、`certs/`、`*.db`、`*.log` 不应进入仓库（均已在 .gitignore）
 - 部署私钥 `deploy_key` 权限保持 600；建议设 passphrase 并存进你自己的密码管理器
 - SSH 主机指纹未配置时脚本只警告不拦截；确认后写入 `PWMGR_SSH_HOST_FINGERPRINT` 启用强校验
-- 同一 IP 连续 5 次认证失败锁 15 分钟；请求体按实际字节限 12 MiB（chunked 也拦）
+- 精确用户名连续失败 5 次锁 15 分钟（大小写敏感）；不可归属失败按 IP 5 次封顶；所有认证失败另计入
+  同 IP 汇总桶，15 分钟累计 30 次锁 15 分钟（防跨真实账号喷洒）；请求体按实际字节限 12 MiB（chunked 也拦）
 - 直连 uvicorn 默认不信任 `X-Forwarded-For`；仅在可信反代后设 `PWMGR_TRUST_PROXY=1`
+
+### 12.1 本轮（S5/S6/S7/脚本迁移）更新说明
+
+- **只更新服务端运行代码（限流/缓存/重发）**：在本机 `server/` 执行 `python _sync_code.py`
+  （上传 `main/store/auth/contacts/forgot/mail_worker/manage` 并重启 `pwmanager.service`；mail timer
+  下一轮自动加载新代码）。重置后旧密码缓存改为每次命中核对 SQLite 当前 salt/hash 指纹，跨进程立即失效。
+- **`server_setup.sh` 脚本改动（迁移顺序/pipefail）日常不生效于已部署服务器**，无需为它重跑 root setup；
+  若将来重跑迁移/初始化：先 `python deploy_via_python.py`（会上传 setup 与 unit 文件），再由 root 执行
+  `sudo bash /opt/pwmanager/server/server_setup.sh`。修复后 `admin.env` 只在 unit 切换、重启和健康检查
+  全部成功后才删除；同步循环改用 awk 不再因 mail.env 缺 pepper 触发 `pipefail` 中断。
+- 重发配额状态写盘失败现在 fail-closed 拒绝重发（返回 `resend_limited`），杜绝磁盘满时绕过每小时 3 次限制。
+- 注册 409 区分 `username_taken` 与 `contact_taken`（协议已同步），新版桌面/安卓客户端分别提示。
+- 离线回归测试：`python test_server.py`、`python test_regressions.py`、
+  `python test_setup_script.py`（Git Bash 沙箱模拟 systemctl/权限命令，覆盖 setup 成功与失败回滚分支）。

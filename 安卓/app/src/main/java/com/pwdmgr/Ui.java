@@ -1,6 +1,9 @@
 package com.pwdmgr;
 
+import android.content.Context;
 import android.content.DialogInterface;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.InputType;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -9,9 +12,11 @@ import android.widget.TextView;
 
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.fragment.app.Fragment;
+import androidx.lifecycle.Lifecycle;
 
+import java.lang.ref.WeakReference;
 import java.util.concurrent.Callable;
-import java.util.function.Consumer;
 
 /** 界面小工具：弹窗保持打开、后台耗时操作、密码框显示切换。 */
 public final class Ui {
@@ -29,41 +34,146 @@ public final class Ui {
         return d;
     }
 
-    /** 后台执行耗时操作（Argon2id 派生 64 MB 内存，手机上 0.5~2 s），期间显示不可取消的进度弹窗；
-     *  结果/异常回到 UI 线程再回调。审计 A7：这些派生/解密此前跑在主线程，低端机上直接 ANR。
-     *  审计 A13：Activity 在后台执行期间被销毁（旋转/划走）时不再回调，避免往已销毁的界面弹窗。 */
+    public interface HeavyOk<T> { void onOk(AppCompatActivity host, T result); }
+    public interface HeavyErr { void onErr(AppCompatActivity host, Exception err); }
+
+    /** 后台执行耗时操作（Argon2id 派生 64 MB 内存），期间显示不可取消的进度弹窗。
+     *
+     *  审计 A13 修正：旧实现 Activity 旋转/销毁时直接 return——既不 dismiss 进度框，
+     *  又把已成功结果丢掉（新建库已落盘却没建会话、解锁成功却没登记会话）。
+     *  现在由 setRetainInstance(true) 的 Fragment 持有后台任务与结果：
+     *  - 旧 Activity 销毁（onDetach）时立即 dismiss 进度框并解除旧界面引用；
+     *  - 后台结果只等重建后的新 Activity 回到 RESUMED 再投递一次，回调用传入的 host（新实例）；
+     *  - 若用户直接关闭退出（非配置重建），Fragment 不再被保留，结果不投递也不泄漏窗口。 */
     public static <T> void runHeavy(final AppCompatActivity act,
                                     final String message,
                                     final Callable<T> work,
-                                    final Consumer<T> onOk,
-                                    final Consumer<Exception> onErr) {
-        View content = LayoutInflater.from(act).inflate(R.layout.dialog_progress, null);
-        ((TextView) content.findViewById(R.id.msg)).setText(message);
-        final AlertDialog d = new AlertDialog.Builder(act)
-                .setView(content)
-                .setCancelable(false)
-                .create();
-        d.show();
-        new Thread(() -> {
-            T result = null;
-            Exception err = null;
-            try {
-                result = work.call();
-            } catch (Exception e) {
-                err = e;
-            }
-            final T fr = result;
-            final Exception fe = err;
-            act.runOnUiThread(() -> {
-                if (act.isFinishing() || act.isDestroyed()) return;
-                try { d.dismiss(); } catch (Exception ignore) {}
-                if (fe != null) {
-                    if (onErr != null) onErr.accept(fe);
-                } else if (onOk != null) {
-                    onOk.accept(fr);
+                                    final HeavyOk<T> onOk,
+                                    final HeavyErr onErr) {
+        HeavyTaskFragment<T> f = new HeavyTaskFragment<>();
+        f.setRetainInstance(true);   // 必须显式保留实例，旋转重建 Fragment 时字段与回调才不丢
+        String tag = "ui_heavy_" + System.nanoTime();
+        act.getSupportFragmentManager().beginTransaction().add(f, tag).commitNow();
+        f.start(act, message, work, onOk, onErr);
+    }
+
+    @SuppressWarnings("deprecation")
+    public static class HeavyTaskFragment<T> extends Fragment {
+        private String message;
+        private Callable<T> work;
+        private HeavyOk<T> onOk;
+        private HeavyErr onErr;
+        private boolean started;
+        private boolean finished;
+        private boolean delivered;
+        private T result;
+        private Exception error;
+        private AlertDialog progressDialog;
+        private WeakReference<AppCompatActivity> hostRef = new WeakReference<>(null);
+        private final Handler main = new Handler(Looper.getMainLooper());
+
+        void start(AppCompatActivity act, String message, Callable<T> work,
+                   HeavyOk<T> onOk, HeavyErr onErr) {
+            this.message = message;
+            this.work = work;
+            this.onOk = onOk;
+            this.onErr = onErr;
+            this.hostRef = new WeakReference<>(act);
+            showProgress(act);
+            if (started) return;
+            started = true;
+            Thread t = new Thread(() -> {
+                T r = null;
+                Exception e = null;
+                try {
+                    r = this.work.call();
+                } catch (Exception ex) {
+                    e = ex;
                 }
-            });
-        }, "pwdmgr-heavy").start();
+                final T fr = r;
+                final Exception fe = e;
+                main.post(() -> {
+                    result = fr;
+                    error = fe;
+                    finished = true;
+                    deliverIfPossible();
+                });
+            }, "pwdmgr-heavy");
+            t.start();
+        }
+
+        private AppCompatActivity activeHost() {
+            AppCompatActivity h = hostRef.get();
+            return (h == null || h.isFinishing() || h.isDestroyed()) ? null : h;
+        }
+
+        private void showProgress(AppCompatActivity act) {
+            dismissProgress();
+            View content = LayoutInflater.from(act).inflate(R.layout.dialog_progress, null);
+            ((TextView) content.findViewById(R.id.msg)).setText(message);
+            progressDialog = new AlertDialog.Builder(act)
+                    .setView(content).setCancelable(false).create();
+            progressDialog.show();
+        }
+
+        private void dismissProgress() {
+            if (progressDialog != null) {
+                try {
+                    if (progressDialog.isShowing()) progressDialog.dismiss();
+                } catch (Exception ignore) {}
+                progressDialog = null;
+            }
+        }
+
+        @Override
+        public void onAttach(Context ctx) {
+            super.onAttach(ctx);
+            if (ctx instanceof AppCompatActivity) hostRef = new WeakReference<>((AppCompatActivity) ctx);
+        }
+
+        @Override
+        public void onResume() {
+            super.onResume();
+            AppCompatActivity h = activeHost();
+            if (h == null) return;
+            if (!finished) {
+                showProgress(h);
+            } else {
+                deliverIfPossible();
+            }
+        }
+
+        @Override
+        public void onDetach() {
+            dismissProgress();
+            hostRef = new WeakReference<>(null);
+            super.onDetach();
+        }
+
+        @Override
+        public void onDestroy() {
+            dismissProgress();
+            super.onDestroy();
+        }
+
+        private void deliverIfPossible() {
+            AppCompatActivity h = activeHost();
+            if (!finished || delivered || !isResumed() || h == null
+                    || !h.getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED)) return;
+            delivered = true;
+            dismissProgress();
+            try {
+                if (error != null) {
+                    if (onErr != null) onErr.onErr(h, error);
+                } else if (onOk != null) {
+                    onOk.onOk(h, result);
+                }
+            } finally {
+                try {
+                    getParentFragmentManager().beginTransaction().remove(this).commitAllowingStateLoss();
+                } catch (Exception ignore) {}
+            }
+        }
     }
 
     /** 切换密码输入框的显示/隐藏；返回切换后是否为明文显示。 */

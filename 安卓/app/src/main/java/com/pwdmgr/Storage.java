@@ -149,7 +149,7 @@ public class Storage {
     public void saveMeta(String vid, JSONObject meta) {
         try {
             // 不在这里建目录：createVault / landNewVaultFromBytes 已显式创建；
-            // 其它保存路径都先写 vault.enc（目录不存在会在那一步失败），不会只剩 meta 的幽灵库
+            // 成对保存路径由 writePairAtomic 统一写 vault.enc + meta.json（已切换的调用不再走单写 saveMeta）
             writeAtomic(metaFile(vid), meta.toString(2).getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) {
             throw new RuntimeException("写 meta 失败: " + e.getMessage());
@@ -186,20 +186,26 @@ public class Storage {
         byte[] salt = Crypto.newSalt();
         byte[] key = Crypto.deriveKey(password, salt,
                 Crypto.ARGON_M, Crypto.ARGON_T, Crypto.ARGON_P);
+        File dir = vidDir(vid, true);
         //noinspection ResultOfMethodCallIgnored
-        vidDir(vid, true).mkdirs();
-        writeAtomic(vaultFile(vid, false), Crypto.encryptVault(v.toJson(), key, salt));
-        JSONObject meta = new JSONObject();
-        meta.put("vid", vid);
-        meta.put("pwd_time", now);
-        meta.put("modified_at", now);
-        meta.put("label", label);
-        meta.put("never_uploaded", true);
-        meta.put("last_account", lastAccount == null ? "" : lastAccount);
-        meta.put("record_count", 0);
-        meta.put("created_at", now);
-        saveMeta(vid, meta);
-        return new NewVault(vid, v, key, salt);
+        dir.mkdirs();
+        try {
+            byte[] blob = Crypto.encryptVault(v.toJson(), key, salt);
+            JSONObject meta = new JSONObject();
+            meta.put("vid", vid);
+            meta.put("pwd_time", now);
+            meta.put("modified_at", now);
+            meta.put("label", label);
+            meta.put("never_uploaded", true);
+            meta.put("last_account", lastAccount == null ? "" : lastAccount);
+            meta.put("record_count", 0);
+            meta.put("created_at", now);
+            writePairAtomic(vid, blob, meta);
+            return new NewVault(vid, v, key, salt);
+        } catch (Exception e) {
+            deleteRecursive(dir);   // 新建库失败不留半个目录
+            throw e;
+        }
     }
 
     /** 解锁结果：库 + 会话 key/salt（后续保存复用，避免每次重跑 Argon2）。 */
@@ -242,7 +248,7 @@ public class Storage {
         // 落库、改库密码的写盘（同样在该锁内）串行。否则两边的快照都可能不含对方刚加的
         // 记录，后写覆盖先写，文件里少一条（内存里仍有，要到下一次保存才补回）。
         synchronized (v) {
-            writeAtomic(vaultFile(vid, false), Crypto.encryptVault(v.toJson(), key, salt));
+            byte[] blob = Crypto.encryptVault(v.toJson(), key, salt);
             JSONObject meta = loadMeta(vid);
             meta.put("vid", vid);
             meta.put("pwd_time", v.pwdTime);
@@ -251,7 +257,7 @@ public class Storage {
             meta.put("record_count", v.activeRecords().size());
             meta.put("never_uploaded", neverUploaded == null ? true : neverUploaded);
             if (!meta.has("created_at")) meta.put("created_at", System.currentTimeMillis());
-            saveMeta(vid, meta);
+            writePairAtomic(vid, blob, meta);
         }
     }
 
@@ -263,16 +269,17 @@ public class Storage {
     public void saveVaultSnapshot(String vid, byte[] encryptedBlob, long pwdTime,
                                   long modifiedAt, String label, int recordCount,
                                   boolean neverUploaded) throws Exception {
-        writeAtomic(vaultFile(vid, false), encryptedBlob);
-        JSONObject meta = loadMeta(vid);
-        meta.put("vid", vid);
-        meta.put("pwd_time", pwdTime);
-        meta.put("modified_at", modifiedAt);
-        meta.put("label", label == null ? JSONObject.NULL : label);
-        meta.put("record_count", recordCount);
-        meta.put("never_uploaded", neverUploaded);
-        if (!meta.has("created_at")) meta.put("created_at", System.currentTimeMillis());
-        writeAtomic(metaFile(vid), meta.toString(2).getBytes(StandardCharsets.UTF_8));
+        synchronized (VAULT_IO_LOCK) {
+            JSONObject meta = loadMeta(vid);
+            meta.put("vid", vid);
+            meta.put("pwd_time", pwdTime);
+            meta.put("modified_at", modifiedAt);
+            meta.put("label", label == null ? JSONObject.NULL : label);
+            meta.put("record_count", recordCount);
+            meta.put("never_uploaded", neverUploaded);
+            if (!meta.has("created_at")) meta.put("created_at", System.currentTimeMillis());
+            writePairAtomic(vid, encryptedBlob, meta);
+        }
     }
 
     /** 读某库当前落盘的完整 vault.enc 字节（含 49B 头），用于推送。 */
@@ -284,42 +291,63 @@ public class Storage {
     public void overwriteFromBytes(String vid, byte[] vaultEncBytes, Vault parsed,
                                    String lastAccount) throws Exception {
         long now = System.currentTimeMillis();
-        writeAtomic(vaultFile(vid, false), vaultEncBytes);
-        JSONObject meta = loadMeta(vid);
-        meta.put("vid", vid);
-        meta.put("pwd_time", parsed.pwdTime);
-        meta.put("modified_at", now);
-        meta.put("label", parsed.label == null ? JSONObject.NULL : parsed.label);
-        meta.put("record_count", parsed.activeRecords().size());
-        // 内容现在与云端某一份一致，不再算"未上传"
-        meta.put("never_uploaded", false);
-        if (lastAccount != null) meta.put("last_account", lastAccount);
-        if (!meta.has("created_at")) meta.put("created_at", now);
-        saveMeta(vid, meta);
+        synchronized (VAULT_IO_LOCK) {
+            JSONObject meta = loadMeta(vid);
+            meta.put("vid", vid);
+            meta.put("pwd_time", parsed.pwdTime);
+            meta.put("modified_at", now);
+            meta.put("label", parsed.label == null ? JSONObject.NULL : parsed.label);
+            meta.put("record_count", parsed.activeRecords().size());
+            // 内容现在与云端某一份一致，不再算"未上传"
+            meta.put("never_uploaded", false);
+            if (lastAccount != null) meta.put("last_account", lastAccount);
+            if (!meta.has("created_at")) meta.put("created_at", now);
+            writePairAtomic(vid, vaultEncBytes, meta);
+        }
     }
 
     /** 把已解密出的云端库落地为全新本地 vid（去除属主/上传时间，不覆盖既有库）。 */
     public String landNewVaultFromBytes(byte[] vaultEncBytes, Vault parsed, String lastAccount) throws Exception {
         String vid = nextVid();
         long now = System.currentTimeMillis();
+        File dir = vidDir(vid, true);
         //noinspection ResultOfMethodCallIgnored
-        vidDir(vid, true).mkdirs();
-        writeAtomic(vaultFile(vid, false), vaultEncBytes);
-        JSONObject meta = new JSONObject();
-        meta.put("vid", vid);
-        meta.put("pwd_time", parsed.pwdTime);
-        meta.put("modified_at", now);
-        meta.put("label", parsed.label == null ? JSONObject.NULL : parsed.label);
-        meta.put("never_uploaded", false);
-        meta.put("last_account", lastAccount == null ? "" : lastAccount);
-        meta.put("record_count", parsed.activeRecords().size());
-        meta.put("created_at", now);
-        saveMeta(vid, meta);
-        return vid;
+        dir.mkdirs();
+        try {
+            JSONObject meta = new JSONObject();
+            meta.put("vid", vid);
+            meta.put("pwd_time", parsed.pwdTime);
+            meta.put("modified_at", now);
+            meta.put("label", parsed.label == null ? JSONObject.NULL : parsed.label);
+            meta.put("never_uploaded", false);
+            meta.put("last_account", lastAccount == null ? "" : lastAccount);
+            meta.put("record_count", parsed.activeRecords().size());
+            meta.put("created_at", now);
+            writePairAtomic(vid, vaultEncBytes, meta);
+            return vid;
+        } catch (Exception e) {
+            deleteRecursive(dir);
+            throw e;
+        }
     }
 
     /** 原子写：临时文件 + fsync + rename。审计报告 B3：全进程共享一把 IO 锁，串行化 vault.enc/meta 的原子写。 */
     private static final Object VAULT_IO_LOCK = new Object();
+
+    /** vault.enc 与 meta.json 成对提交：两临时文件均落盘 fsync 后再替换，第二步失败回滚第一步。 */
+    /** 供改密路径在极端代数冲突时把刚写的新盘快照恢复回写盘前的旧快照。 */
+    void restoreDiskSnapshot(String vid, byte[] vaultBytes, JSONObject meta) throws Exception {
+        writePairAtomic(vid, vaultBytes, meta);
+    }
+
+    private void writePairAtomic(String vid, byte[] vaultBytes, JSONObject meta) throws Exception {
+        // 写失败原样抛给调用方，此时磁盘仍是旧的成对文件
+        byte[] metaBytes = meta.toString(2).getBytes(StandardCharsets.UTF_8);
+        synchronized (VAULT_IO_LOCK) {
+            FilePairCommitter.commit(VAULT_IO_LOCK, vaultFile(vid, false), vaultBytes,
+                    metaFile(vid), metaBytes);
+        }
+    }
 
     private static void writeAtomic(File target, byte[] data) throws IOException {
         // 审计 A5：不在这里建目录——写操作不该把一个已被删除的库目录又造出来；

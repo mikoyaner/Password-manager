@@ -68,14 +68,17 @@ public class PwdMgrAutofillService extends AutofillService {
     @Override
     public void onFillRequest(FillRequest request, CancellationSignal cancel, FillCallback callback) {
         List<FillContext> ctxs = request.getFillContexts();
-        String pkg = lower(packageOf(ctxs.get(ctxs.size() - 1).getStructure()));
-        // 不参与本应用自己的密码框：编辑记录时系统会反过来提示“保存到密码管理器”，
-        // 形成重复保存/自我填充的弹窗（记录本来就是要写入本库的）
-        if (getPackageName().equals(pkg)) {
-            callback.onSuccess(null);
-            return;
-        }
+        String pkg = packageOf(ctxs);
         Parsed pf = parseAll(ctxs, pkg);
+        // 自身包只排除记录编辑页（防重复保存）与主密码解锁页；服务器登录框允许填充，
+        // 但需已解锁且有用户名框（避免新建/解锁主密码框或锁态下弹自解锁死循环）。
+        if (getPackageName().equals(pkg)) {
+            AssistStructure st = lastStructure(ctxs);
+            if (isSelfRecordOrMasterScreen(st) || pf.usernameId == null || !VaultHolder.get().isUnlocked()) {
+                callback.onSuccess(null);
+                return;
+            }
+        }
 
         if (pf.passwordId == null) { // 页面没有密码框，不参与
             callback.onSuccess(null);
@@ -143,12 +146,15 @@ public class PwdMgrAutofillService extends AutofillService {
     @Override
     public void onSaveRequest(SaveRequest request, SaveCallback callback) {
         List<FillContext> ctxs = request.getFillContexts();
-        String pkg = lower(packageOf(ctxs.get(ctxs.size() - 1).getStructure()));
-        if (getPackageName().equals(pkg)) {
-            callback.onSuccess();   // 忽略自身包：不重复保存
-            return;
-        }
+        String pkg = packageOf(ctxs);
         Parsed pf = parseAll(ctxs, pkg);
+        if (getPackageName().equals(pkg)) {
+            AssistStructure st = lastStructure(ctxs);
+            if (isSelfRecordOrMasterScreen(st) || pf.usernameId == null) {
+                callback.onSuccess();   // 记录编辑页/主密码框不捕获；服务器登录框正常保存
+                return;
+            }
+        }
         String pass = pf.passwordValue;
         if (pf.passwordId == null || TextUtils.isEmpty(pass)) {
             callback.onFailure("未捕获到密码");
@@ -172,70 +178,56 @@ public class PwdMgrAutofillService extends AutofillService {
         final String fUser = user;
         final String fPass = pass;
         saveExecutor.execute(() -> {
-            try {
-                // 审计新3 残留：本 lambda 跑在 executor 线程，不受 UI 消息队列
-                // 约束。若此刻正在改库密码（rekey），这里取到的是【旧】key/salt，
-                // 落盘可能插在 rekey 写盘之后，把新密文覆盖成旧密钥加密的文件
-                // → 一律拒绝，让用户稍后再触发一次保存即可。
-                if (VaultHolder.isRekeying()) {
-                    callback.onFailure("密码库正在改密，请稍后重试");
-                    return;
+            String err = saveCapturedCredential(fTitle, fUrl, fUser, fPass, new Storage(this));
+            if (err != null) callback.onFailure(err);
+            else callback.onSuccess();
+        });
+    }
+
+    /** 自动捕获落库核心（同步执行，返回 null 表示成功/重复，非 null 为面向用户的失败原因）。
+     *  抽成包级方法便于设备测试直接注入写盘失败验证"内存回滚 + 磁盘不变"。 */
+    String saveCapturedCredential(String fTitle, String fUrl, String fUser, String fPass,
+                                  Storage storage) {
+        VaultHolder h = VaultHolder.get();
+        if (VaultHolder.isRekeying()) return "密码库正在改密，请稍后重试";
+        VaultHolder.Snapshot snap = h.snapshot();
+        if (snap == null || snap.vault == null) return "密码管理器未解锁";
+        try {
+            // 去重 + 改内存前复核 + 新增 + 序列化加密 + 写盘前复核 + 成对原子写盘
+            // + 失败内存回滚，全部在同一把 Vault 监视器锁内（与 UI persist/改密互斥）。
+            synchronized (snap.vault) {
+                if (!h.isCurrent(snap) || VaultHolder.isRekeying()) {
+                    return "密码库刚刚更新过，请重新触发自动保存";
                 }
-                // 审计报告 S1：同锁内一次取整份会话快照——executor 排队期间用户
-                // 切库/换会话，也不会出现"A 库内容用 B 库密钥加密写进 B 库"的串库
-                VaultHolder.Snapshot snap = h.snapshot();
-                if (snap == null || snap.vault == null) {
-                    callback.onFailure("密码管理器未解锁");
-                    return;
-                }
-                Storage storage = new Storage(this);
-                boolean dup;
-                byte[] blob = null;
-                long pwdTime = 0;
-                long modifiedAt = 0;
-                String label = null;
-                int recCount = 0;
-                // B4 残留修复：去重 + 新增 + 序列化 + 加密全部在 Vault 自己的
-                // 监视器锁内（与 UI 线程的 add/update 互斥），锁外只写文件
-                synchronized (snap.vault) {
-                    dup = hasSameLogin(snap.vault, fUrl, fUser, fPass);
-                    if (!dup) {
-                        snap.vault.add(Vault.TYPE_LOGIN, fTitle,
-                                fUrl.isEmpty() ? null : fUrl,
-                                fUser.isEmpty() ? null : fUser,
-                                fPass, null, "自动捕获");
-                        blob = Crypto.encryptVault(snap.vault.toJson(),
-                                                   snap.key, snap.salt);
-                        pwdTime = snap.vault.pwdTime;
-                        modifiedAt = snap.vault.modifiedAt;
-                        label = snap.vault.label;
-                        recCount = snap.vault.activeRecords().size();
-                    }
-                }
-                if (dup) {
-                    callback.onSuccess();   // 重复凭据：无事可做
-                    return;
-                }
-                // 复核代数 + 写盘同样在 Vault 锁内（与 UI 线程的 persist / 改库密码写盘互斥）：
-                // 锁外"复核 → 写盘"之间仍可能插进一次改库密码的写盘，随后这里用旧密钥
-                // 密文把新文件覆盖掉（磁盘=旧密码、会话=新密码，下次新密码解不开）
-                synchronized (snap.vault) {
-                    // 写盘前确认该库仍是当前解锁的库（S1），且会话没有被整体换掉（A3：
-                    // 排队期间若发生拉取覆盖/改库密码/重新解锁，手里的库内容和密钥都已过期，
-                    // 只比对 vid 挡不住——那几种操作都不改 vid）
-                    if (!h.isCurrent(snap)) {
-                        callback.onFailure("密码库刚刚更新过，请重新触发自动保存");
-                        return;
+                if (hasSameLogin(snap.vault, fUrl, fUser, fPass)) return null;
+
+                long prevModified = snap.vault.modifiedAt;
+                long prevDirty = snap.vault.dirtySeq;
+                String newId = snap.vault.add(Vault.TYPE_LOGIN, fTitle,
+                        fUrl.isEmpty() ? null : fUrl,
+                        fUser.isEmpty() ? null : fUser,
+                        fPass, null, "自动捕获");
+                try {
+                    byte[] blob = Crypto.encryptVault(snap.vault.toJson(), snap.key, snap.salt);
+                    long pwdTime = snap.vault.pwdTime;
+                    long modifiedAt = snap.vault.modifiedAt;
+                    String label = snap.vault.label;
+                    int recCount = snap.vault.activeRecords().size();
+                    if (!h.isCurrent(snap) || VaultHolder.isRekeying()) {
+                        throw new IllegalStateException("密码库会话已更新，本次自动保存已回滚");
                     }
                     storage.saveVaultSnapshot(snap.vid, blob, pwdTime, modifiedAt,
                                               label, recCount, true);
+                } catch (Exception e) {
+                    snap.vault.rollback(newId, null, prevModified, prevDirty);
+                    throw e;
                 }
-                storage.logSync(snap.vid, "自动捕获保存 " + fTitle + " / " + fUser);
-                callback.onSuccess();
-            } catch (Exception e) {
-                callback.onFailure("保存失败: " + e.getMessage());
             }
-        });
+            storage.logSync(snap.vid, "自动捕获保存 " + fTitle + " / " + fUser);
+            return null;
+        } catch (Exception e) {
+            return "保存失败: " + e.getMessage();
+        }
     }
 
     /** 同 URL + 同用户名 + 同密码视为重复，避免每次登录都新增一条。 */
@@ -260,25 +252,53 @@ public class PwdMgrAutofillService extends AutofillService {
         String webDomain;
     }
 
-    /** 遍历请求里的【全部】FillContext（审计 A9）：不少应用在聚焦输入框时会提交多份结构，
-     *  输入框可能只出现在其中一份里；只看最后一份会漏掉字段，表现为"该出现填充建议时没有"。
-     *  采用"最后一个含密码框的结构"，都没有则退回最后一份。 */
+    /** 合并请求里的【全部】FillContext：用户名与密码分处两个结构时合并两者，
+     *  而不是只挑最后一份结构。密码取最后一个含密码框的，用户名取最后一个含用户名框的；
+     *  webDomain 优先取密码结构里的可信域名，缺了再从其它同包结构补。 */
     private Parsed parseAll(List<FillContext> ctxs, String pkg) {
         boolean trustWeb = TRUSTED_BROWSERS.contains(pkg);
-        Parsed chosen = null;
-        Parsed last = null;
+        List<Parsed> parts = new ArrayList<>();
         for (FillContext c : ctxs) {
             if (c == null) continue;
             AssistStructure st = c.getStructure();
             if (st == null) continue;
-            Parsed p = parse(st, trustWeb);
-            last = p;
-            if (p.passwordId != null) chosen = p;
+            // 不同包名的结构绝不互相拼字段（防伪造 context 拼接他人表单）
+            String sp = packageOf(st);
+            if (pkg != null && !pkg.isEmpty() && !sp.isEmpty() && !pkg.equalsIgnoreCase(sp)) continue;
+            parts.add(parse(st, trustWeb));
         }
-        return chosen != null ? chosen : (last != null ? last : new Parsed());
+        return mergeParsed(parts);
     }
 
-    private Parsed parse(AssistStructure s, boolean trustWeb) {
+    static Parsed mergeParsed(List<Parsed> parts) {
+        Parsed merged = new Parsed();
+        for (Parsed p : parts) {
+            if (p == null) continue;
+            if (p.passwordId != null) {
+                merged.passwordId = p.passwordId;
+                merged.passwordValue = p.passwordValue;
+            }
+            if (p.usernameId != null) {
+                merged.usernameId = p.usernameId;
+                merged.usernameValue = p.usernameValue;
+            }
+            if (p.webDomain != null && !p.webDomain.isEmpty()) {
+                if (p.passwordId != null || merged.webDomain == null) merged.webDomain = p.webDomain;
+            }
+        }
+        return merged;
+    }
+
+    /** webDomain 采信规则：仅可信浏览器包（trustWeb=true）且当前尚未记录域名时采信非空候选值；
+     *  不限定节点 className（兼容 GeckoView / Chrome 虚拟节点）。 */
+    static String acceptWebDomain(String current, String candidate, boolean trustWeb) {
+        if (trustWeb && current == null && candidate != null && !candidate.trim().isEmpty()) {
+            return candidate.trim();
+        }
+        return current;
+    }
+
+    Parsed parse(AssistStructure s, boolean trustWeb) {
         Parsed p = new Parsed();
         for (int w = 0; w < s.getWindowNodeCount(); w++) {
             AssistStructure.WindowNode win = s.getWindowNodeAt(w);
@@ -292,11 +312,10 @@ public class PwdMgrAutofillService extends AutofillService {
         if (n == null) return;
         int imp = n.getImportantForAutofill();
         if (imp == View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS) return;   // 连子树一起排除
-        // A1：域名只采信可信浏览器包里的 WebView 节点（见 TRUSTED_BROWSERS 注释）
-        if (trustWeb && p.webDomain == null && n.getWebDomain() != null
-                && "android.webkit.WebView".contentEquals(n.getClassName())) {
-            p.webDomain = n.getWebDomain();
-        }
+        // A1：域名只采信白名单浏览器包里的节点（见 TRUSTED_BROWSERS 注释）。不再限定
+        // className 必须等于 android.webkit.WebView——新版 Chrome 原生虚拟节点、Firefox
+        // GeckoView 的 className 可能是 View/GeckoView 等，安全边界由"可信浏览器包名"保证。
+        p.webDomain = acceptWebDomain(p.webDomain, n.getWebDomain(), trustWeb);
         AutofillId id = n.getAutofillId();
         if (id != null && imp != View.IMPORTANT_FOR_AUTOFILL_NO
                 && imp != View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS) {
@@ -335,9 +354,42 @@ public class PwdMgrAutofillService extends AutofillService {
 
     private static String packageOf(AssistStructure s) {
         try {
-            if (s.getActivityComponent() != null) return s.getActivityComponent().getPackageName();
+            if (s != null && s.getActivityComponent() != null) {
+                return lower(s.getActivityComponent().getPackageName());
+            }
         } catch (Exception ignore) {}
         return "";
+    }
+
+    private static String packageOf(List<FillContext> ctxs) {
+        if (ctxs == null) return "";
+        for (FillContext c : ctxs) {
+            if (c == null) continue;
+            String p = packageOf(c.getStructure());
+            if (!p.isEmpty()) return p;
+        }
+        return "";
+    }
+
+    private static AssistStructure lastStructure(List<FillContext> ctxs) {
+        if (ctxs == null) return null;
+        for (int i = ctxs.size() - 1; i >= 0; i--) {
+            FillContext c = ctxs.get(i);
+            if (c != null && c.getStructure() != null) return c.getStructure();
+        }
+        return null;
+    }
+
+    /** 本 App 的记录编辑页和库主密码解锁页不触发密码捕获/填充；其余自身页面（服务器登录）允许。 */
+    private static boolean isSelfRecordOrMasterScreen(AssistStructure s) {
+        if (s == null) return false;
+        try {
+            if (s.getActivityComponent() != null) {
+                String cls = s.getActivityComponent().getClassName();
+                return cls.endsWith(".RecordEditActivity") || cls.endsWith(".UnlockActivity");
+            }
+        } catch (Exception ignore) {}
+        return false;
     }
 
     private static String text(AssistStructure.ViewNode n) {

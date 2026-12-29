@@ -21,16 +21,11 @@ import tempfile
 from string import Template
 from urllib.parse import urlsplit
 
-try:
-    from PyQt6.QtCore import Qt, QPoint, QUrl
-    from PyQt6.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QPainter,
-                             QPalette, QPen, QPixmap, QPolygon)
-    from PyQt6.QtWidgets import QApplication, QStyleFactory, QToolButton
-except ImportError:
-    from PyQt5.QtCore import Qt, QPoint, QUrl
-    from PyQt5.QtGui import (QColor, QDesktopServices, QFont, QFontDatabase, QIcon, QPainter,
-                             QPalette, QPen, QPixmap, QPolygon)
-    from PyQt5.QtWidgets import QApplication, QStyleFactory, QToolButton
+from qt_compat import (  # noqa: F401
+    QT_BINDING, QApplication, QColor, QDesktopServices, QFont, QFontDatabase, QIcon,
+    QPainter, QPalette, QPen, QPixmap, QPolygon, QPoint, QStyleFactory, QToolButton, Qt,
+    QUrl,
+)
 
 # ---- 图标字形（Segoe MDL2 Assets）----
 MDL2 = "Segoe MDL2 Assets"

@@ -151,12 +151,16 @@ public class HomeActivity extends AppCompatActivity {
             final String fP = p;
             // 审计 A7：派生 + 加密放到后台线程
             Ui.runHeavy(this, "正在创建密码库…", () -> storage.createVault(fP, storage.getLastAccount()),
-                    nv -> {
-                        VaultHolder.get().unlock(nv.vid, nv.vault, fP, nv.key, nv.salt);
-                        storage.setLastVid(nv.vid);
-                        d.dismiss();
-                        enterMain();
-                    }, e -> toast("创建失败: " + e.getMessage()));
+                    (host, nv) -> {
+                        HomeActivity self = (HomeActivity) host;
+                        if (!VaultHolder.get().unlock(nv.vid, nv.vault, fP, nv.key, nv.salt)) {
+                            self.toast("密码库正在改密，请稍后打开新库 #" + nv.vid);
+                            return;
+                        }
+                        self.storage.setLastVid(nv.vid);
+                        try { d.dismiss(); } catch (Exception ignore) {}
+                        self.enterMain();
+                    }, (host, e) -> ((HomeActivity) host).toast("创建失败: " + e.getMessage()));
         });
         d.show();
     }
@@ -204,11 +208,13 @@ public class HomeActivity extends AppCompatActivity {
             try {
                 SyncClient c = newClient(account, servicePwd);
                 JSONArray vaults = c.listVaults();
-                if (remember) SecretStore.saveServicePwd(this, account, servicePwd);
-                else SecretStore.deleteServicePwd(this, account);
+                boolean credOk = remember
+                        ? SecretStore.saveServicePwd(this, account, servicePwd)
+                        : SecretStore.deleteServicePwd(this, account);
                 storage.setLastAccount(account);
                 runOnUiThread(() -> {
                     if (!alive()) return;
+                    if (!credOk) toast("登录成功，但本机“记住密码”写入失败，下次需重输");
                     int k = vaults == null ? 0 : vaults.length();
                     if (k == 0) {
                         new AlertDialog.Builder(this).setTitle("登录成功")
@@ -285,18 +291,22 @@ public class HomeActivity extends AppCompatActivity {
                 String vid = storage.landNewVaultFromBytes(vaultEncBytes, parsed, account);
                 storage.logSync(vid, "登录拉取 ok @" + account + " 云端#" + cloudVid);
                 return new Object[]{vid, parsed, opened};
-            }, r -> {
+            }, (host, r) -> {
+                HomeActivity self = (HomeActivity) host;
                 String vid = (String) r[0];
                 Vault parsed = (Vault) r[1];
                 Crypto.Opened opened = (Crypto.Opened) r[2];
-                VaultHolder.get().unlock(vid, parsed, p, opened.key, opened.salt);
-                storage.setLastVid(vid);
-                storage.setLastAccount(account);
-                d.dismiss();
-                enterMain();
-            }, e -> {
-                if (e instanceof Crypto.UnlockException) toast("密码库密码错误或数据损坏");
-                else toast("解密失败: " + e.getMessage());
+                if (!VaultHolder.get().unlock(vid, parsed, p, opened.key, opened.salt)) {
+                    self.toast("密码库正在改密，请稍后从本地列表打开库 #" + vid);
+                    return;
+                }
+                self.storage.setLastVid(vid);
+                self.storage.setLastAccount(account);
+                try { d.dismiss(); } catch (Exception ignore) {}
+                self.enterMain();
+            }, (host, e) -> {
+                if (e instanceof Crypto.UnlockException) ((HomeActivity) host).toast("密码库密码错误或数据损坏");
+                else ((HomeActivity) host).toast("解密失败: " + e.getMessage());
             });
         });
         d.show();
@@ -341,6 +351,8 @@ public class HomeActivity extends AppCompatActivity {
                 });
             } catch (SyncClient.UsernameTakenException e) {
                 runOnUiThread(() -> { if (alive()) toast("用户名已被占用"); });
+            } catch (SyncClient.ContactTakenException e) {
+                runOnUiThread(() -> { if (alive()) toast("邮箱或手机号已被其他账号绑定"); });
             } catch (Exception e) {
                 runOnUiThread(() -> { if (alive()) toast("注册失败: " + e.getMessage()); });
             }
