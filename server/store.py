@@ -476,6 +476,31 @@ def put_vault(*, username: str, pwd_time: int, label: Optional[str],
             "ciphertext_sha256": ciphertext_sha256, "kept": int(kept)}
 
 
+def delete_vault(username: str, vid: int) -> Optional[int]:
+    """删除该用户名下指定的一份历史库（v2.8.5）。
+
+    属主条件写在 WHERE 里：不属该用户或不存在都不删任何行、返回 None
+    （调用方据此回 404 no_vault，与 get_vault 同语义，不泄露他人 vid 是否存在）。
+    成功返回删后该用户剩余份数。
+    """
+    with _lock, _connect() as conn:
+        cur = conn.execute("DELETE FROM vaults WHERE username = ? AND vid = ?",
+                           (username, vid))
+        if cur.rowcount == 0:
+            return None
+        kept = conn.execute(
+            "SELECT COUNT(*) FROM vaults WHERE username = ?", (username,)
+        ).fetchone()[0]
+    return int(kept)
+
+
+def clear_vaults(username: str) -> int:
+    """清空该用户名下全部历史库，账号本身保留（v2.8.5）。返回删除份数。"""
+    with _lock, _connect() as conn:
+        cur = conn.execute("DELETE FROM vaults WHERE username = ?", (username,))
+        return int(cur.rowcount)
+
+
 # ===== 服务器统计 =====
 
 def user_count() -> int:

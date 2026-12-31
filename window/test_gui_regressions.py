@@ -1,6 +1,7 @@
-"""桌面端回归测试：Qt 绑定统一 / QShortcut / 二次失焦遮罩 / 弹窗超时也自动锁。
+"""桌面端回归测试：Qt 绑定统一 / QShortcut / 二次失焦遮罩 / 弹窗超时也自动锁 /
+云端库删除与清空（v2.8.5：状态码映射、管理循环、never_uploaded 联动）。
 
-运行：QT_QPA_PLATFORM=offscreen python test_desktop_regressions.py
+运行：QT_QPA_PLATFORM=offscreen python test_gui_regressions.py
 """
 import os
 import sys
@@ -118,6 +119,135 @@ def run():
                 pass
         finally:
             sync._request = orig_req
+
+        # ---- v2.8.5 云端库管理：删除指定一份 / 清空（规范 §8.2-5）----
+        # 协议层：服务器状态码 → 异常/返回值映射（不发真实网络请求）
+        orig_req = sync._request
+        try:
+            c = sync.SyncClient("https://example.com", "u", "p")
+            sync._request = lambda *a, **k: (404, {"detail": {"error": "no_vault"}})
+            try:
+                c.delete_vault(7); raise AssertionError("404 应抛 NotFoundError")
+            except sync.NotFoundError:
+                pass
+            sync._request = lambda *a, **k: (405, {"detail": "Method Not Allowed"})
+            for fn in (lambda: c.delete_vault(7), c.clear_vaults):
+                try:
+                    fn(); raise AssertionError("405（旧服务器）应抛 ServerTooOldError")
+                except sync.ServerTooOldError:
+                    pass
+            sync._request = lambda *a, **k: (401, {"detail": {"error": "x"}})
+            try:
+                c.clear_vaults(); raise AssertionError("401 应抛 AuthError")
+            except sync.AuthError:
+                pass
+            sync._request = lambda *a, **k: (200, {"ok": True, "vid": 7, "kept": 2})
+            assert c.delete_vault(7) == {"ok": True, "vid": 7, "kept": 2}
+            sync._request = lambda *a, **k: (200, {"ok": True, "deleted": 2})
+            assert c.clear_vaults() == {"ok": True, "deleted": 2}
+        finally:
+            sync._request = orig_req
+
+        # UI 循环：用假云端 + 脚本化的对话框驱动 _cloud_manage_loop
+        class FakeCloud:
+            def __init__(self):
+                self.rows = [{"vid": i, "label": f"v{i}", "upload_time": i * 1000,
+                              "pwd_time": 0, "ciphertext_sha256": "0" * 64} for i in (3, 2, 1)]
+                self.fail_with = None
+
+            def list_vaults(self):
+                return [dict(r) for r in self.rows]
+
+            def delete_vault(self, vid):
+                if self.fail_with:
+                    raise self.fail_with
+                before = len(self.rows)
+                self.rows = [r for r in self.rows if r["vid"] != vid]
+                if len(self.rows) == before:
+                    raise sync.NotFoundError("no_vault")
+                return {"ok": True, "vid": vid, "kept": len(self.rows)}
+
+            def clear_vaults(self):
+                if self.fail_with:
+                    raise self.fail_with
+                n = len(self.rows)
+                self.rows = []
+                return {"ok": True, "deleted": n}
+
+        script: list = []
+        shown: list = []
+
+        class ScriptedPicker(app_mod.ServerVaultPickerDialog):
+            def exec(self):
+                step = script.pop(0)
+                kind, row = step
+                if kind == "cancel":
+                    self.action = None; self.reject(); return 0
+                if kind != "clear":
+                    self.list.setCurrentRow(row)
+                {"delete": self._delete, "clear": self._clear, "download": self._download}[kind]()
+                return 1
+
+        orig_picker = app_mod.ServerVaultPickerDialog
+        orig_q, orig_i = app_mod.QMessageBox.question, app_mod.QMessageBox.information
+        app_mod.ServerVaultPickerDialog = ScriptedPicker
+        app_mod.QMessageBox.question = staticmethod(lambda *a, **k: app_mod.QMessageBox.StandardButton.Yes)
+        app_mod.QMessageBox.information = staticmethod(
+            lambda parent, title, text, *a, **k: shown.append(title) or app_mod.QMessageBox.StandardButton.Ok)
+        try:
+            storage.vault_path("1")                      # 建目录
+            cloud = FakeCloud()
+            meta = {"vid": "1", "never_uploaded": False, "last_account": "alice"}
+            storage.save_meta("1", meta)
+            # 删较旧的一份（列表第 2 项）→ 本地标记不变
+            script[:] = [("delete", 1), ("cancel", 0)]
+            assert w._cloud_manage_loop(cloud, {"username": "alice"}, cloud.list_vaults(),
+                                        allow_download=True) == ("cancel", None)
+            assert [r["vid"] for r in cloud.rows] == [3, 1]
+            assert storage.load_meta("1").get("never_uploaded") is False, "删较旧的一份不应改本地标记"
+            # 删最新一份（第 1 项）→ 本地标回 never_uploaded
+            script[:] = [("delete", 0), ("cancel", 0)]
+            w._cloud_manage_loop(cloud, {"username": "alice"}, cloud.list_vaults(), allow_download=False)
+            assert [r["vid"] for r in cloud.rows] == [1]
+            assert storage.load_meta("1").get("never_uploaded") is True, "删最新一份应标回未同步"
+            # 别的账号删除 → 不动本地标记
+            storage.save_meta("1", {**meta})
+            script[:] = [("delete", 0), ("cancel", 0)]
+            w._cloud_manage_loop(cloud, {"username": "bob"}, cloud.list_vaults(), allow_download=False)
+            assert storage.load_meta("1").get("never_uploaded") is False
+            # 清空 → 云端为空，循环以 cancel 收尾并提示"云端已空"
+            cloud = FakeCloud(); shown.clear()
+            script[:] = [("clear", 0)]
+            assert w._cloud_manage_loop(cloud, {"username": "x"}, cloud.list_vaults(),
+                                        allow_download=True) == ("cancel", None)
+            assert cloud.rows == [] and shown == ["云端已空"]
+            # 下载动作原样返回选中的 vid
+            cloud = FakeCloud()
+            script[:] = [("download", 1)]
+            assert w._cloud_manage_loop(cloud, {"username": "x"}, cloud.list_vaults(),
+                                        allow_download=True) == ("download", 2)
+            # 旧服务器 → 提示后退出；单份已不存在 → 提示后继续循环
+            cloud = FakeCloud(); cloud.fail_with = sync.ServerTooOldError("old"); shown.clear()
+            script[:] = [("delete", 0)]
+            assert w._cloud_manage_loop(cloud, {"username": "x"}, cloud.list_vaults(),
+                                        allow_download=False) == ("cancel", None)
+            assert shown == ["服务器不支持"]
+            cloud = FakeCloud(); cloud.fail_with = sync.NotFoundError("no_vault"); shown.clear()
+            script[:] = [("delete", 0), ("cancel", 0)]
+            w._cloud_manage_loop(cloud, {"username": "x"}, cloud.list_vaults(), allow_download=False)
+            assert [r["vid"] for r in cloud.rows] == [3, 2, 1] and shown == ["云端无该份"], (cloud.rows, shown)
+            # 对话框本身：三个按钮各自的 action / vid；无下载模式没有"下载这一份"
+            d = app_mod.ServerVaultPickerDialog(FakeCloud().list_vaults(), None, allow_download=False)
+            assert "【最新】" in d.list.item(0).text() and "【最新】" not in d.list.item(1).text()
+            d.list.setCurrentRow(2); d._delete()
+            assert (d.action, d.delete_vid, d.result()) == ("delete", 1, 1)
+            d2 = app_mod.ServerVaultPickerDialog([], None)
+            assert not d2.del_btn.isEnabled() and not d2.clear_btn.isEnabled()
+            d2._clear(); assert d2.action == "clear"
+        finally:
+            app_mod.ServerVaultPickerDialog = orig_picker
+            app_mod.QMessageBox.question, app_mod.QMessageBox.information = orig_q, orig_i
+            storage.delete_vault("1")
     finally:
         w.close()
         w.deleteLater()

@@ -438,39 +438,79 @@ def server_vault_display(entry: dict) -> str:
 
 
 class ServerVaultPickerDialog(QDialog):
-    """从『当前账号』名下的历史库（≤5 份，新→旧）中挑一份下载。
+    """『当前账号』名下的历史库（≤5 份，新→旧）：挑一份下载，或删除某一份 / 清空全部（v2.8.5）。
 
     只展示上传时间 / label / 云端编号，**不显示属主**（属主即当前登录账号）。
+    本对话框不发任何网络请求：用户意图记在 action 上——download（selected_vid 有效）/
+    delete（delete_vid 有效）/ clear / None（取消）——由调用方执行并二次确认。
+    allow_download=False 时用于"只管理、不拉取"的入口。
     """
 
-    def __init__(self, vaults: list[dict], parent=None):
+    def __init__(self, vaults: list[dict], parent=None, *, allow_download: bool = True):
         super().__init__(parent)
         self.vaults = vaults
         self.selected_vid: int | None = None
-        self.setWindowTitle("选择云端密码库")
-        self.setMinimumWidth(420)
+        self.delete_vid: int | None = None
+        self.action: str | None = None
+        self.setWindowTitle("云端密码库")
+        self.setMinimumWidth(470)
         lay = QVBoxLayout(self)
         lay.addWidget(QLabel(
-            f"该账号在云端有 {len(vaults)} 份历史库（服务器只保留最近 5 份），选择要拉取的一份："))
+            f"该账号在云端有 {len(vaults)} 份历史库（服务器只保留最近 5 份）。"
+            + ("选择要拉取的一份：" if allow_download else "可删除指定的某一份，或清空全部：")))
         self.list = QListWidget()
-        for m in vaults:
-            item = QListWidgetItem(server_vault_display(m))
+        for i, m in enumerate(vaults):
+            item = QListWidgetItem(server_vault_display(m) + ("　【最新】" if i == 0 else ""))
             item.setData(Qt.ItemDataRole.UserRole, m.get("vid"))
             self.list.addItem(item)
         if vaults:
             self.list.setCurrentRow(0)  # 默认最新一份
         lay.addWidget(self.list)
-        bb = _cn_buttons(QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
-                              | QDialogButtonBox.StandardButton.Cancel))
-        bb.button(QDialogButtonBox.StandardButton.Ok).setText("下载这一份")
-        bb.accepted.connect(self._ok); bb.rejected.connect(self.reject)
+        hint = QLabel("删除/清空只动云端，本地密码库不受影响；删除后不可恢复。")
+        hint.setProperty("hint", True); hint.setWordWrap(True)
+        lay.addWidget(hint)
+        bb = _cn_buttons(QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel))
+        bb.rejected.connect(self.reject)
+        if allow_download:
+            dl = QPushButton("下载这一份"); _set_prop(dl, "primary", True)
+            dl.clicked.connect(self._download)
+            bb.addButton(dl, QDialogButtonBox.ButtonRole.AcceptRole)
+            self.list.itemDoubleClicked.connect(lambda _item: self._download())
+        self.del_btn = QPushButton("删除选中")
+        self.del_btn.clicked.connect(self._delete)
+        self.clear_btn = QPushButton("清空全部…")
+        self.clear_btn.clicked.connect(self._clear)
+        bb.addButton(self.del_btn, QDialogButtonBox.ButtonRole.ActionRole)
+        bb.addButton(self.clear_btn, QDialogButtonBox.ButtonRole.ActionRole)
+        self.del_btn.setEnabled(bool(vaults))
+        self.clear_btn.setEnabled(bool(vaults))
         lay.addWidget(bb)
 
-    def _ok(self):
+    def _current_vid(self, what: str) -> int | None:
         cur = self.list.currentItem()
         if cur is None:
-            QMessageBox.information(self, "请选择", "请先选择一份云端库。"); return
-        self.selected_vid = cur.data(Qt.ItemDataRole.UserRole)
+            QMessageBox.information(self, "请选择", f"请先选择要{what}的那一份。")
+            return None
+        return cur.data(Qt.ItemDataRole.UserRole)
+
+    def _download(self):
+        vid = self._current_vid("拉取")
+        if vid is None:
+            return
+        self.selected_vid = vid
+        self.action = "download"
+        self.accept()
+
+    def _delete(self):
+        vid = self._current_vid("删除")
+        if vid is None:
+            return
+        self.delete_vid = vid
+        self.action = "delete"
+        self.accept()
+
+    def _clear(self):
+        self.action = "clear"
         self.accept()
 
 
@@ -836,6 +876,10 @@ class SyncDialog(QDialog):
         self.pull_btn.clicked.connect(lambda: self._finish("pull"))
         btns.addWidget(self.push_btn); btns.addWidget(self.pull_btn)
         lay.addLayout(btns)
+        # 单独一行：三个长按钮并排会把对话框撑到 900px 以上
+        self.manage_btn = QPushButton("管理云端密码库（删除 / 清空）…")
+        self.manage_btn.clicked.connect(lambda: self._finish("manage"))
+        lay.addWidget(self.manage_btn)
         back = QPushButton("返回")
         back.clicked.connect(lambda: self.stack.setCurrentIndex(0))
         lay.addWidget(back)
@@ -875,7 +919,8 @@ class SyncDialog(QDialog):
             self.action_info.setText(
                 f"已登录：{u}\n云端有 {len(vaults)} 份历史库（保留最近 5 份）。\n"
                 f"最新一份：上传={_ts_str(int(latest.get('upload_time') or 0))}  "
-                f"label={latest.get('label') or '(空)'}")
+                f"label={latest.get('label') or '(空)'}\n"
+                f"想删掉某一份或清空云端 → 点『管理云端密码库』。")
         else:
             self.action_info.setText(
                 f"已登录：{u}\n该账号云端还没有密码库。\n"
@@ -1636,11 +1681,20 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(self, "云端无库",
                                      "该用户名在服务器上没有密码库。")
                 continue
-            pick = ServerVaultPickerDialog(vaults, self)
-            if not pick.exec() or pick.selected_vid is None:
+            try:
+                kind, chosen = self._cloud_manage_loop(
+                    client, {"username": u}, vaults, allow_download=True)
+            except sync.PinError as e:
+                QMessageBox.critical(self, "证书指纹不匹配", str(e)); return False
+            except sync.AuthError:
+                QMessageBox.critical(self, "登录失败", "用户名或用户密码错误。")
+                continue
+            except sync.SyncError as e:
+                QMessageBox.critical(self, "连接失败", str(e)); return False
+            if kind != "download":
                 return False
             try:
-                info = wait_for(self, lambda: client.get_vault(pick.selected_vid),
+                info = wait_for(self, lambda: client.get_vault(chosen),
                                 "正在下载云端密码库…")
             except sync.NotFoundError:
                 QMessageBox.critical(self, "云端无库", "该份库已不存在，请重试。")
@@ -2149,6 +2203,8 @@ class MainWindow(QMainWindow):
                 self._do_register(client, r)
             elif r["mode"] == "pull":
                 self._do_pull(client, r)
+            elif r["mode"] == "manage":
+                self._do_manage(client, r)
             else:
                 self._do_push(client, r)
         except sync.PinError as e:
@@ -2234,6 +2290,96 @@ class MainWindow(QMainWindow):
         self._set_status(
             f"推送成功 · 云端新增第 {resp['vid']} 份（现保留 {resp['kept']}/5 份）")
 
+    def _do_manage(self, client: sync.SyncClient, r: dict):
+        """同步对话框『管理云端密码库』：只删除/清空，不拉取（规范 §8.2-5）。"""
+        vaults = wait_for(self, client.list_vaults, "正在获取云端库列表…")
+        if not vaults:
+            QMessageBox.information(self, "云端为空", "该账号在云端还没有密码库。")
+            self._set_status("云端无数据")
+            return
+        self._cloud_manage_loop(client, r, vaults, allow_download=False)
+
+    def _mark_cloud_latest_removed(self, username: str) -> None:
+        """规范 §8.2-5：云端已不含本地最近一次推送的状态（删了最新一份或清空）→
+        本地标回 never_uploaded，状态芯片显示"未同步"，提醒重新推送。
+
+        只在"本次登录账号 == 本地库 last_account"时联动；只动这一个字段。
+        """
+        if not self.vid or not username:
+            return
+        meta = storage.load_meta(self.vid)
+        if meta.get("last_account") != username or meta.get("never_uploaded"):
+            return
+        meta["never_uploaded"] = True
+        storage.save_meta(self.vid, meta)
+        self._refresh_header(meta)
+        self._set_status("云端最新一份已删除 · 本地库需重新推送")
+
+    def _cloud_manage_loop(self, client: sync.SyncClient, r: dict, vaults: list[dict],
+                           *, allow_download: bool) -> tuple[str, int | None]:
+        """云端库对话框循环（规范 §8.2-5）：删除/清空后刷新列表重开，直到用户挑了一份
+        要下载或关闭。返回 ("download", vid) 或 ("cancel", None)。
+
+        删除/清空只动云端，每次都二次确认。认证/证书/其它网络异常原样抛给调用方
+        （_sync 或 _login_flow 已有统一的错误提示）。
+        """
+        yes = QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        while True:
+            pick = ServerVaultPickerDialog(vaults, self, allow_download=allow_download)
+            pick.exec()
+            act = pick.action
+            if act is None:
+                return "cancel", None
+            if act == "download":
+                return "download", pick.selected_vid
+            removed_latest = False
+            try:
+                if act == "delete":
+                    entry = next((v for v in vaults if v.get("vid") == pick.delete_vid), None)
+                    shown = server_vault_display(entry) if entry else f"云端 #{pick.delete_vid}"
+                    if QMessageBox.question(
+                            self, "删除云端密码库",
+                            f"确定删除这一份云端密码库？\n\n{shown}\n\n"
+                            "删除后不可恢复。云端其它份、账号和本地密码库都不受影响。",
+                            yes, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                        continue
+                    resp = wait_for(self, lambda: client.delete_vault(pick.delete_vid),
+                                    "正在删除云端密码库…")
+                    removed_latest = bool(vaults) and vaults[0].get("vid") == pick.delete_vid
+                    if self.vid:
+                        storage.log_sync(self.vid, f"删除云端份 @{r['username']} "
+                                         f"云端#{pick.delete_vid} 剩余{resp.get('kept')}份")
+                    self._set_status(f"已删除云端第 {pick.delete_vid} 份"
+                                     f"（剩余 {resp.get('kept')} 份）")
+                else:
+                    if QMessageBox.question(
+                            self, "清空云端密码库",
+                            f"确定删除该账号在云端的全部 {len(vaults)} 份密码库？\n\n"
+                            "账号会保留，之后仍可推送；删除后不可恢复。本地密码库不受影响。",
+                            yes, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                        continue
+                    resp = wait_for(self, client.clear_vaults, "正在清空云端密码库…")
+                    removed_latest = bool(vaults)
+                    if self.vid:
+                        storage.log_sync(self.vid, f"清空云端份 @{r['username']} "
+                                         f"删除{resp.get('deleted')}份")
+                    self._set_status(f"云端已清空（删除 {resp.get('deleted')} 份），账号保留")
+            except sync.ServerTooOldError:
+                QMessageBox.information(
+                    self, "服务器不支持",
+                    "当前服务器版本过旧，暂不支持删除云端密码库。\n"
+                    "请先升级服务器端（v2.8.5 及以上）。")
+                return "cancel", None
+            except sync.NotFoundError:
+                QMessageBox.information(self, "云端无该份",
+                                        "这一份已经不在云端了（可能刚被删除）。")
+            if removed_latest:
+                self._mark_cloud_latest_removed(r["username"])
+            vaults = wait_for(self, client.list_vaults, "正在刷新云端库列表…")
+            if not vaults:
+                QMessageBox.information(self, "云端已空", "该账号在云端已没有密码库。")
+                return "cancel", None
+
     def _do_pull(self, client: sync.SyncClient, r: dict):
         vaults = wait_for(self, client.list_vaults, "正在获取云端库列表…")
         if not vaults:
@@ -2242,11 +2388,11 @@ class MainWindow(QMainWindow):
                 "该账号在云端还没有密码库。请先用『推送』上传。")
             self._set_status("云端无数据")
             return
-        pick = ServerVaultPickerDialog(vaults, self)
-        if not pick.exec() or pick.selected_vid is None:
+        kind, chosen = self._cloud_manage_loop(client, r, vaults, allow_download=True)
+        if kind != "download":
             self._set_status("已取消"); return
         try:
-            info = wait_for(self, lambda: client.get_vault(pick.selected_vid),
+            info = wait_for(self, lambda: client.get_vault(chosen),
                             "正在下载云端密码库…")
         except sync.NotFoundError:
             QMessageBox.information(self, "云端无该库", "该份库已不存在，请重试。")

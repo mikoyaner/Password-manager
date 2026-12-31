@@ -130,6 +130,40 @@ def run():
     assert c.get(f"/vault/{dave_vid}", headers=bob).status_code == 404
     assert c.get("/vaults", headers=bob).json() == {"vaults": []}
 
+    # 7b. v2.8.5 主动删除云端份：只能删自己名下的；单份删除 + 清空（账号保留）
+    #      前面步骤已把"不可归属 IP 桶"记了 4 次（无凭据 / 不存在的用户 / 注册冲突），
+    #      下面还要再发无凭据请求，先清计数，否则同一进程里后续请求都会被 429。
+    auth._attempts.clear(); auth._spray_attempts.clear()
+    top = vs[0]["vid"]
+    assert c.request("DELETE", f"/vault/{top}").status_code == 401
+    assert c.request("DELETE", f"/vault/{top}", headers=bob).status_code == 404, "他人不得删除"
+    assert len(c.get("/vaults", headers=a).json()["vaults"]) == 5, "被拒绝的删除不得生效"
+    # vid 超出 64 位有符号范围：路径层拦成 422，而不是 OverflowError → 500
+    assert c.request("DELETE", "/vault/9223372036854775808", headers=a).status_code == 422
+    assert c.request("DELETE", "/vault/-1", headers=a).status_code == 422
+    r = c.request("DELETE", f"/vault/{top}", headers=a)
+    assert r.status_code == 200 and r.json() == {"ok": True, "vid": top, "kept": 4}, r.text
+    assert c.get(f"/vault/{top}", headers=a).status_code == 404, "已删的份不得再可下载"
+    assert [v["vid"] for v in c.get("/vaults", headers=a).json()["vaults"]] == \
+        [v["vid"] for v in vs[1:]], "只应删掉指定的那一份"
+    assert c.request("DELETE", f"/vault/{top}", headers=a).status_code == 404, "重复删除 → 404"
+    # 清空必须显式 confirm
+    assert c.request("DELETE", "/vaults", headers=a).status_code == 422
+    assert c.request("DELETE", "/vaults", headers=a,
+                     json={"confirm": False}).status_code == 400
+    assert c.request("DELETE", "/vaults").status_code == 401
+    assert len(c.get("/vaults", headers=a).json()["vaults"]) == 4, "未 confirm 不得清空"
+    r = c.request("DELETE", "/vaults", headers=a, json={"confirm": True})
+    assert r.status_code == 200 and r.json() == {"ok": True, "deleted": 4}, r.text
+    assert c.get("/vaults", headers=a).json() == {"vaults": []}
+    assert c.get("/vaults", headers=a).status_code == 200, "清空只删库，账号必须保留"
+    assert c.request("DELETE", "/vaults", headers=a,
+                     json={"confirm": True}).json()["deleted"] == 0
+    # 删光后仍可继续推送，份数从头计数
+    r = c.put("/vault", headers=a, json={"pwd_time": 2000, "label": "again",
+                                         "ciphertext": _vault(9)})
+    assert r.status_code == 200 and r.json()["kept"] == 1, r.text
+
     # 8. 改用户密码（当前密码由 Basic 证明）
     assert c.post("/change_service_pwd", headers=_auth("dave", "password123"),
                   json={"new_pwd": "newpassword1"}).status_code == 200

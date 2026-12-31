@@ -23,7 +23,8 @@ import javax.net.ssl.X509TrustManager;
  * 同步客户端 v2.3（规范 §7）。
  *
  * - HTTP Basic 认证（username + 用户密码/服务密码）；无 token、无 revision、无乐观锁。
- * - 云端多版本：PUT 每次新增一份；GET /vaults 列 ≤5 份；GET /vault/{vid} 下载指定一份。
+ * - 云端多版本：PUT 每次新增一份；GET /vaults 列 ≤5 份；GET /vault/{vid} 下载指定一份；
+ *   DELETE /vault/{vid} 删除指定一份、DELETE /vaults 清空全部（账号保留，v2.8.5）。
  * - 自签 HTTPS：信任链放行但【握手中】校验证书 SHA-256 指纹（pinning），不符握手即失败；
  *   连接后再复核一次，任何情况下不符都拒绝发送应用层数据。
  * - 整库覆盖式：不做客户端合并。
@@ -48,6 +49,10 @@ public class SyncClient {
     }
     public static class NotFoundException extends SyncException {
         public NotFoundException(String m) { super(m); }
+    }
+    /** 服务器未部署该端点（v2.8.5 起的删除/清空云端库）：405 = 版本过旧，需先升级服务器。 */
+    public static class ServerTooOldException extends SyncException {
+        public ServerTooOldException(String m) { super(m); }
     }
 
     private final String base;
@@ -354,6 +359,37 @@ public class SyncClient {
             throw e;
         } catch (Exception e) {
             throw new SyncException("注销请求构造失败: " + e.getMessage());
+        }
+    }
+
+    /** DELETE /vault/{vid}（v2.8.5，规范 §7.4b）：删除本账号名下指定的一份云端库。返回 {ok, vid, kept}。
+     *  不属本账号或不存在 → NotFoundException；服务器未部署该端点（405）→ ServerTooOldException。 */
+    public JSONObject deleteVault(int vid) throws SyncException {
+        Resp r = request("/vault/" + vid, "DELETE", null, true);
+        if (r.status == 401) throw new AuthException("用户名或用户密码错误");
+        if (r.status == 404) throw new NotFoundException("云端无该份密码库（可能刚被删除）");
+        if (r.status == 405) throw new ServerTooOldException("服务器版本过旧，不支持删除云端密码库");
+        if (r.status != 200) throw new SyncException("DELETE /vault 失败 (" + r.status + "): " + extractErr(r.body));
+        try {
+            return r.json();
+        } catch (Exception e) {
+            throw new SyncException("DELETE /vault 解析失败: " + e.getMessage());
+        }
+    }
+
+    /** DELETE /vaults（v2.8.5，规范 §7.4c）：清空本账号全部云端库，账号保留。返回 {ok, deleted}。 */
+    public JSONObject clearVaults() throws SyncException {
+        Resp r = request("/vaults", "DELETE", "{\"confirm\":true}", true);
+        if (r.status == 401) throw new AuthException("用户名或用户密码错误");
+        // /vaults 路径老服务器只有 GET：方法不存在回 405；个别反代会改写成 404
+        if (r.status == 404 || r.status == 405) {
+            throw new ServerTooOldException("服务器版本过旧，不支持清空云端密码库");
+        }
+        if (r.status != 200) throw new SyncException("DELETE /vaults 失败 (" + r.status + "): " + extractErr(r.body));
+        try {
+            return r.json();
+        } catch (Exception e) {
+            throw new SyncException("DELETE /vaults 解析失败: " + e.getMessage());
         }
     }
 }

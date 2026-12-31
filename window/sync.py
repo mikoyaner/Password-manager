@@ -2,7 +2,7 @@
 
 - HTTPS + 证书 SHA-256 指纹 pinning（发送任何数据前校验）
 - HTTP Basic 认证（用户密码）
-- 端点：/health /register /vault GET/PUT /change_service_pwd /account DELETE
+- 端点：/health /register /vault GET/PUT/DELETE /vaults DELETE /change_service_pwd /account DELETE
 """
 from __future__ import annotations
 
@@ -37,6 +37,10 @@ class ContactTakenError(SyncError):
 
 class NotFoundError(SyncError):
     """404 无云端库。"""
+
+
+class ServerTooOldError(SyncError):
+    """服务器未部署该端点（405/404）：版本过旧，需先升级服务器（v2.8.5 起的删除云端库）。"""
 
 
 def _ssl_context(cert_fingerprint: str | None):
@@ -220,6 +224,41 @@ class SyncClient:
             raise AuthError("用户名或用户密码错误")
         if status != 200:
             raise SyncError(f"PUT /vault 失败 ({status}): {resp}")
+        return resp
+
+    def delete_vault(self, vid: int) -> dict:
+        """DELETE /vault/{vid}（v2.8.5，规范 §7.4b）：删除本账号名下指定的一份云端库。
+
+        返回 {ok, vid, kept}。不属本账号与不存在同为 404；服务器不认识该方法时回 405，
+        表示版本过旧。
+        """
+        status, resp = _request(self._url(f"/vault/{vid}"), method="DELETE",
+                                basic=self._basic(), cert_fingerprint=self.fp)
+        if status == 401:
+            raise AuthError("用户名或用户密码错误")
+        if status == 404:
+            raise NotFoundError("云端无该份密码库（可能刚被删除）")
+        if status == 405:
+            raise ServerTooOldError("服务器版本过旧，不支持删除云端密码库")
+        if status != 200:
+            raise SyncError(f"DELETE /vault 失败 ({status}): {_extract_err(resp)}")
+        return resp
+
+    def clear_vaults(self) -> dict:
+        """DELETE /vaults（v2.8.5，规范 §7.4c）：清空本账号全部云端库，账号保留。
+
+        返回 {ok, deleted}。
+        """
+        status, resp = _request(self._url("/vaults"), method="DELETE",
+                                body={"confirm": True}, basic=self._basic(),
+                                cert_fingerprint=self.fp)
+        if status == 401:
+            raise AuthError("用户名或用户密码错误")
+        # /vaults 路径老服务器只有 GET：方法不存在回 405；个别反代会改写成 404
+        if status in (404, 405):
+            raise ServerTooOldError("服务器版本过旧，不支持清空云端密码库")
+        if status != 200:
+            raise SyncError(f"DELETE /vaults 失败 ({status}): {_extract_err(resp)}")
         return resp
 
     def change_service_pwd(self, new_pwd: str) -> dict:

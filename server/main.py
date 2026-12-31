@@ -2,6 +2,7 @@
 
 规范 §7 端点全部实现。仅存密文与用户元数据，永不存明文密码/主密码。
 云端库多版本：每用户每次上传新增一行，保留最新 5 份（FIFO），只能拉自己名下的。
+账号可主动删除自己名下的某一份（DELETE /vault/{vid}）或全部（DELETE /vaults，账号保留）。
 """
 import base64
 import binascii
@@ -12,7 +13,7 @@ import os
 import re
 import sqlite3
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Path, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -121,6 +122,16 @@ class ChangeServicePwdReq(BaseModel):
 
 class DeleteAccountReq(BaseModel):
     confirm: bool
+
+
+class ClearVaultsReq(BaseModel):
+    # 与 DELETE /account 同样的显式确认位：清空是不可恢复操作，必须明说 confirm=true
+    confirm: bool
+
+
+# 路径里的 vid 是 SQLite INTEGER（有符号 64 位）；越界值在驱动层会抛 OverflowError
+# 而不是 sqlite3.Error（审计核实），所以在这里就拦成 422，不到数据库层
+_VID_MAX = 2 ** 63 - 1
 
 
 # ===== 工具 =====
@@ -340,6 +351,44 @@ def put_vault(req: PutVaultReq,
         log.exception("put_vault: db error user=%s", username)
         raise HTTPException(status_code=500, detail={"error": "db_error"})
     return result
+
+
+@app.delete("/vault/{vid}")
+def delete_vault(vid: int = Path(ge=0, le=_VID_MAX),
+                 username: str = Depends(auth.basic_auth)):
+    """删除本账号名下指定的一份历史库（v2.8.5，协议 §7.4b）。
+
+    只动这一行：账号、其它份、其它账号均不受影响。属主条件在 store 层的 WHERE 里，
+    不属自己与不存在同样 404 no_vault（与 GET /vault/{vid} 一致，不泄露他人 vid）。
+    """
+    try:
+        kept = store.delete_vault(username, vid)
+    except sqlite3.Error:
+        log.exception("delete_vault: db error user=%s vid=%d", username, vid)
+        raise HTTPException(status_code=500, detail={"error": "db_error"})
+    if kept is None:
+        raise HTTPException(status_code=404, detail={"error": "no_vault"})
+    # 只记账号名/编号/剩余份数，不记任何库内容
+    log.info("vault deleted: user=%s vid=%d kept=%d", username, vid, kept)
+    return {"ok": True, "vid": vid, "kept": kept}
+
+
+@app.delete("/vaults")
+def clear_vaults(req: ClearVaultsReq,
+                 username: str = Depends(auth.basic_auth)):
+    """清空本账号名下全部历史库，账号保留（v2.8.5，协议 §7.4c）。
+
+    与 DELETE /account 的区别：不碰 users 表，用户密码/联系方式哈希原样保留。
+    """
+    if not req.confirm:
+        raise HTTPException(status_code=400, detail={"error": "confirm_required"})
+    try:
+        deleted = store.clear_vaults(username)
+    except sqlite3.Error:
+        log.exception("clear_vaults: db error user=%s", username)
+        raise HTTPException(status_code=500, detail={"error": "db_error"})
+    log.info("vaults cleared: user=%s deleted=%d", username, deleted)
+    return {"ok": True, "deleted": deleted}
 
 
 @app.post("/change_service_pwd")

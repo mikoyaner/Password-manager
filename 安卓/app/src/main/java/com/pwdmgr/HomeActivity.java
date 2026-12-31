@@ -249,7 +249,32 @@ public class HomeActivity extends AppCompatActivity {
                     int cloudVid = chosen.optInt("vid");
                     downloadAndDecrypt(account, servicePwd, cloudVid);
                 })
+                // 规范 §8.2-5：删除某一份 / 清空云端（账号保留，不动本地库内容）
+                .setNeutralButton("删除 / 清空…", (d, w) -> CloudVaultManager.show(
+                        this, newClient(account, servicePwd), account, vaults,
+                        (line, log, latest) -> onCloudVaultsChanged(account, log, latest)))
                 .setNegativeButton("取消", null).show();
+    }
+
+    /** 云端删除/清空后的本地联动（UI 线程）：审计行写进 last_account 为该账号的本地库同步日志；
+     *  若云端已不含最新一份，这些库里仍标"已同步"的改标回未同步（只动 never_uploaded 一个字段）。 */
+    private void onCloudVaultsChanged(String account, String logLine, boolean latestRemoved) {
+        try {
+            for (JSONObject m : storage.listVaults()) {
+                String vid = m.optString("vid", "");
+                if (vid.isEmpty() || !account.equals(m.optString("last_account", ""))) continue;
+                storage.logSync(vid, logLine);
+                if (latestRemoved && !m.optBoolean("never_uploaded", true)) {
+                    JSONObject meta = storage.loadMeta(vid);
+                    if (meta == null) continue;
+                    meta.put("never_uploaded", true);
+                    storage.saveMeta(vid, meta);
+                }
+            }
+        } catch (Exception e) {
+            toast("同步状态写入失败: " + e.getMessage());
+        }
+        refreshVaultList();
     }
 
     /** 下载指定云端份，再询问密码库密码解密，成功则落地为新本地 vid。 */

@@ -510,13 +510,48 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void chooseAction(String account, String servicePwd, JSONArray cloudVaults, int k) {
-        String[] actions = {"推送到服务器（云端新增一份）", "从服务器拉取（选一份覆盖本地）"};
+        String[] actions = {"推送到服务器（云端新增一份）", "从服务器拉取（选一份覆盖本地）",
+                "管理云端库（删除某一份 / 清空）"};
         new AlertDialog.Builder(this).setTitle("选择同步动作")
                 .setItems(actions, (d, which) -> {
                     if (which == 0) confirmPush(account, servicePwd);
-                    else pullFromServer(account, servicePwd, cloudVaults, k);
+                    else if (which == 1) pullFromServer(account, servicePwd, cloudVaults, k);
+                    else manageCloud(account, servicePwd, cloudVaults);
                 })
                 .setNegativeButton("取消", null).show();
+    }
+
+    /** 规范 §8.2-5：云端库管理（删除某一份 / 清空，账号保留，不动本地库内容）。 */
+    private void manageCloud(String account, String servicePwd, JSONArray cloudVaults) {
+        CloudVaultManager.show(this, newClient(account, servicePwd), account, cloudVaults,
+                (line, log, latest) -> onCloudVaultsChanged(account, line, log, latest));
+    }
+
+    /** 云端删除/清空后的本地联动（UI 线程）：审计行写进当前库同步日志；若云端已不含最新一份，
+     *  且当前库 last_account 就是本次登录账号，则把它标回未同步（只动 never_uploaded 一个字段）。 */
+    private void onCloudVaultsChanged(String account, String statusLine, String logLine,
+                                      boolean latestRemoved) {
+        String vid0 = vid();
+        if (vid0 == null || vid0.isEmpty()) return;
+        boolean relinked = false;
+        try {
+            storage.logSync(vid0, logLine);
+            if (latestRemoved) {
+                JSONObject meta = storage.loadMeta(vid0);
+                if (meta != null && account.equals(meta.optString("last_account", ""))
+                        && !meta.optBoolean("never_uploaded", true)) {
+                    meta.put("never_uploaded", true);
+                    storage.saveMeta(vid0, meta);
+                    relinked = true;
+                }
+            }
+        } catch (Exception e) {
+            toast("同步状态写入失败: " + e.getMessage());
+        }
+        if (vid0.equals(vid())) {
+            updateHeader();
+            setStatus(relinked ? "云端最新一份已删除 · 本地库需重新推送" : statusLine);
+        }
     }
 
     // ---- 推送 ----
@@ -651,6 +686,8 @@ public class MainActivity extends AppCompatActivity {
                         downloadAndOverwrite(account, servicePwd, cloudVid, vid0);
                     }
                 })
+                // 规范 §8.2-5：同一列表里也能删除某一份 / 清空云端
+                .setNeutralButton("删除 / 清空…", (d, w) -> manageCloud(account, servicePwd, cloudVaults))
                 .setNegativeButton("取消", null).show();
     }
 
